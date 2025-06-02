@@ -1,0 +1,49 @@
+import openeo
+
+connection = openeo.connect("openeo.dataspace.copernicus.eu")
+list_id = connection.list_collection_ids()
+sentinel2_l2a = connection.describe_collection("SENTINEL2_L2A")
+
+print(list_id)
+
+connection.authenticate_oidc()
+
+datacube = connection.load_collection(
+    "SENTINEL2_L2A",
+    spatial_extent={"west": 24.5, "east": 25.0, "south": 60.0, "north": 60.2},
+    temporal_extent = ["2023-06-01", "2023-08-31"],
+    bands=["B02", "B03", "B04", "B08", "B11", "SCL"],
+    #max_cloud_cover=85,
+)
+
+epsilon = 0.0001
+green = datacube.band("B03")
+red = datacube.band("B04")
+nir = datacube.band("B08")
+swir1 = datacube.band("B11")
+scl = datacube.band("SCL")
+
+water_mask = scl == 6
+nir_wl = 842
+red_wl = 665
+swir_wl = 1610
+
+turbidity = (nir / (red+epsilon)).mask(~water_mask)
+ndwi = (green-nir) / (green+nir)
+ndwi_masked = ndwi.mask(~water_mask)
+fai = nir-(red+(swir1-red)*((nir_wl - red_wl) / (swir_wl - red_wl)))
+fai_masked = fai.mask(~water_mask)
+
+turbidity_median = turbidity.reduce_dimension(dimension="t", reducer="median")
+ndwi_median = ndwi_masked.reduce_dimension("t", "median")
+fai_median = fai_masked.reduce_dimension("t", "median")
+
+is_water = ndwi > 0
+
+result = is_water.reduce_dimension(dimension="t", reducer="mean") > 0.5
+
+#output = result.save_result(format="GTiff")
+output = turbidity_median.save_result(format="GTiff")
+job = output.execute_batch()
+
+download_path = job.get_results().download_files(target="classified_result")
