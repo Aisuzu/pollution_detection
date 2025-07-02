@@ -28,22 +28,27 @@ nir_wl = 842
 red_wl = 665
 swir_wl = 1610
 
-turbidity = (nir / (red+epsilon)).mask(~water_mask)
+turbidity_nir = (nir / (red+epsilon)).mask(~water_mask)
+turbidity_coast = (green/(red+epsilon))
 ndwi = (green-nir) / (green+nir)
 ndwi_masked = ndwi.mask(~water_mask)
 fai = nir-(red+(swir1-red)*((nir_wl - red_wl) / (swir_wl - red_wl)))
 fai_masked = fai.mask(~water_mask)
 
-turbidity_median = turbidity.reduce_dimension(dimension="t", reducer="median")
+turbidity_median = turbidity_nir.reduce_dimension(dimension="t", reducer="median")
+turbidity_coast_median = turbidity_coast.reduce_dimension(dimension="t", reducer="median")
 ndwi_median = ndwi_masked.reduce_dimension("t", "median")
 fai_median = fai_masked.reduce_dimension("t", "median")
+
+stacked = ndwi_masked.merge_cubes(fai_masked).merge_cubes(turbidity_median).merge_cubes(turbidity_coast_median)
 
 is_water = ndwi > 0
 
 result = is_water.reduce_dimension(dimension="t", reducer="mean") > 0.5
 
 #output = result.save_result(format="GTiff")
-output = turbidity_median.save_result(format="GTiff")
+#output = turbidity_median.save_result(format="GTiff")
+output = stacked.save_result(format="GTiff")
 job = output.execute_batch()
 
 download_path = job.get_results().download_files(target="classified_result")
