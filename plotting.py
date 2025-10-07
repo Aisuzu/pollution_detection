@@ -5,9 +5,45 @@ from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 import matplotlib.pyplot as plt
+import matplotlib.image as pltimg
 import os
 import time
 
+with rasterio.open('wakashio_result/openEO_2020-07-17Z.tif') as src:
+    data = src.read()   # shape: (bands, height, width)
+    profile = src.profile
+
+# Assume band order: [B02, B03, B04, B08, B11, SCL]
+B02 = data[0].astype(float)  # Blue
+B03 = data[1].astype(float)  # Green
+B04 = data[2].astype(float)  # Red
+B08 = data[3].astype(float)  # NIR
+
+# --- Helper: normalize to [0,1] for plotting ---
+def normalize(band):
+    band_min, band_max = np.nanpercentile(band, (2, 98))  # stretch between 2-98%
+    return np.clip((band - band_min) / (band_max - band_min), 0, 1)
+
+# --- Create True Color (RGB) ---
+rgb = np.dstack([normalize(B04), normalize(B03), normalize(B02)])
+
+# --- Create False Color (NIR, Red, Green) ---
+false_color = np.dstack([normalize(B08), normalize(B04), normalize(B03)])
+
+# --- Plot ---
+fig, axes = plt.subplots(1, 2, figsize=(14, 7))
+
+axes[0].imshow(rgb)
+axes[0].set_title("True Color (RGB)")
+axes[0].axis("off")
+
+axes[1].imshow(false_color)
+axes[1].set_title("False Color (NIR-Red-Green)")
+axes[1].axis("off")
+
+plt.show()
+
+'''
 image_stack = []
 
 for root, dirs, files in os.walk("classified_result"):
@@ -99,9 +135,8 @@ plt.colorbar(label="Cluster")
 plt.title("KMeans Clustering of NDWI/FAI Time Series")
 plt.show()
 
-'''
 tiff_file = None
-for root, dirs, files in os.walk("classified_result"):
+for root, dirs, files in os.walk("wakashio_result"):
     for file in files:
         if file.endswith(".tif"):
             tiff_file = os.path.join(root, file)
@@ -113,7 +148,7 @@ if tiff_file:
         data = src.read(1)  # Read single band
         plt.figure(figsize=(8, 6))
         plt.imshow(data, cmap="viridis", vmin=0.5, vmax=2.5, interpolation="none")
-        plt.title("Turbidity Map – Helsinki Summer 2023")
+        plt.title("Turbidity Map")
         plt.colorbar(label="Turbidity Index (B08/B04)")
         plt.axis("off")
         plt.show()

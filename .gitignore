@@ -195,3 +195,5 @@ cython_debug/
 
 #Custom folders to ignore
 classified_result
+wakashio_raw_bands
+wakashio_result
