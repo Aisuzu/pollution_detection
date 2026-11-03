@@ -49,6 +49,7 @@ MAX_CLOUD = 20  # % – used only for timeframe search
 TOKEN_URL = "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token"
 PROCESS_URL = "https://sh.dataspace.copernicus.eu/api/v1/process"
 STATS_URL = "https://sh.dataspace.copernicus.eu/api/v1/statistics"
+CATALOG_URL = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products"
 
 load_dotenv(Path(__file__).parent / ".env")
 CLIENT_ID = os.environ["CLIENT_ID"]
@@ -113,7 +114,7 @@ function evaluatePixel(samples) {
 # Call satellite picture
 # ----------------------------------------------------------------------------
 
-def get_scene(token: str, bbox, zeitraum, breite=1024):
+def get_scene(token: str, bbox, timeframe, width=1024):
     """Load the AOI as 7-Band-Float-GeoTIFF via Process API."""
     body = {
         "input": {
@@ -124,7 +125,7 @@ def get_scene(token: str, bbox, zeitraum, breite=1024):
             "data": [
                 {
                     "dataFilter": {
-                        "timeRange": {"from": zeitraum[0], "to": zeitraum[1]},
+                        "timeRange": {"from": timeframe[0], "to": timeframe[1]},
                     },
                     "processing": {},
                     "type": "sentinel-2-l2a",
@@ -132,8 +133,8 @@ def get_scene(token: str, bbox, zeitraum, breite=1024):
             ],
         },
         "output": {
-            "width": breite,
-            "height": round(breite * (bbox[3] - bbox[1]) / (bbox[2] - bbox[0])),
+            "width": width,
+            "height": round(width * (bbox[3] - bbox[1]) / (bbox[2] - bbox[0])),
             "responses": [
                 {
                     "identifier": "default",
@@ -154,58 +155,44 @@ def get_scene(token: str, bbox, zeitraum, breite=1024):
     return resp.content
 
 
-def get_timeframe(token: str, bbox, from_day, to_day, max_cloud=20):
-    """Find scene with the clearest view/the least clouds."""
-    evalscript = """
-    //VERSION=3
-    function setup() {
-      return { input: ["red", "green", "blue", "dataMask"],
-               output: { bands: 4, sampleType: "UINT8" } };
-    }
-    function evaluatePixel(s) {
-      var rgb = [3.5 * s.red, 3.5 * s.green, 3.5 * s.blue].map(
-        function (v) { return v / 10000 * 255; });
-      rgb.push(s.dataMask);
-      return rgb;
-    }
-    """
-    body = {
-        "input": {
-            "bounds": {
-                "bbox": list(bbox),
-                "properties": {"crs": "http://www.opengis.net/def/crs/EPSG/0/4326"},
-            },
-            "data": [
-                {
-                    "dataFilter": {
-                        "timeRange": {"from": from_day, "to": to_day},
-                        "maxCloudCoverage": max_cloud,
-                    },
-                    "type": "sentinel-2-l2a",
-                }
-            ],
-        },
-        "aggregation": {
-            "timeRange": {"from": from_day, "to": to_day},
-            "aggregationInterval": {"of": "P1D"},
-            "evalscript": evalscript,
-        },
-        "calculations": {"default": {}},
-    }
-    resp = requests.post(
-        STATS_URL,
-        json=body,
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=60,
+def get_timeframe(bbox, from_day, to_day, max_cloud=20):
+    w, s, o, n = bbox
+    polygon = f"POLYGON(({w} {s},{o} {s},{o} {n},{w} {n},{w} {s}))"
+    von_iso = from_day.replace("Z", ".000Z")
+    bis_iso = to_day.replace("Z", ".000Z")
+    filtering = (
+        "Collection/Name eq 'SENTINEL-2' "
+        f"and OData.CSC.Intersects(area=geography'SRID=4326;{polygon}') "
+        f"and ContentDate/Start ge {von_iso} "
+        f"and ContentDate/Start le {bis_iso} "
+        "and Attributes/OData.CSC.StringAttribute/any("
+        "att:att/Name eq 'productType' and att/OData.CSC.StringAttribute/Value eq 'S2MSI2A') "
+        "and Attributes/OData.CSC.DoubleAttribute/any("
+        f"att:att/Name eq 'cloudCover' and att/Value lt {max_cloud})"
+    )
+    resp = requests.get(
+        CATALOG_URL,
+        params={"$filter": filtering, "$top": 200},
+        timeout=30,
     )
     if resp.status_code != 200:
-        print(f"Notification: Something went wrong looking for the best frame ({resp.status_code}), use pre-configured timeframe.")
+        print(f"Warning: Catalogue search resulted in an error ({resp.status_code}), using pre-configured timeframe.")
         return None
-    daten = resp.json().get("data", [])
-    if not daten:
+    products = resp.json().get("value", [])
+    if not products:
+        print("Warning: no scene under clouds, using pre-configured timeframe.")
         return None
-    best = min(daten, key=lambda d: d.get("basicStats", {}).get("meanCloudCoverage", 99))
-    return best["interval"]["from"][:10]
+
+    def wolkenanteil(p):
+        for att in p.get("Attributes", []):
+            if att.get("Name") == "cloudCover":
+                return float(att.get("Value", 100))
+        return 100.0
+
+    best = min(products, key=wolkenanteil)
+    print(f"Catalogue: {len(products)} found scene, best: "
+          f"{best['ContentDate']['Start'][:10]} ({wolkenanteil(best):.1f} % clouds)")
+    return best["ContentDate"]["Start"][:10]
 
 
 # ----------------------------------------------------------------------------
@@ -333,7 +320,7 @@ def main():
     print("Get Access-Token ...")
     token = get_access_token(CLIENT_ID, CLIENT_SECRET)
 
-    best_day = get_timeframe(token, BBOX, TIMEFRAME[0], TIMEFRAME[1], MAX_CLOUD)
+    best_day = get_timeframe(BBOX, TIMEFRAME[0], TIMEFRAME[1], MAX_CLOUD)
     if best_day:
         print(f"Beste scene: {best_day}")
         timeframe = (f"{best_day}T00:00:00Z", f"{best_day}T23:59:59Z")
