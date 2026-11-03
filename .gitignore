@@ -197,3 +197,7 @@ cython_debug/
 classified_result
 wakashio_raw_bands
 wakashio_result
+images
+config.env
+*.png
+*.tif
