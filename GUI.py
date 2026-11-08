@@ -1,10 +1,11 @@
 """
 GUI fuer den Meer-Verschmutzungs-Detektor (token-frei, AWS STAC).
 
-Auswahlmoeglichkeiten:
-  1. Analyse-Algorithmus (Gesamtuebersicht / Algen NDCI / Truebung NDTI)
-  2. Gebiet (Ostsee- / Nordsee-Preset oder eigene BBox)
-  3. Sprache (DE/EN) – alle Texte liegen in ui_texts.json
+Modernes Design:
+  - Blaue Farbwelt (Maritim-Theme)
+  - Abschnitte als Karten mit runden Ecken und Ueberschriften
+  - Runde Buttons mit Hover-Effekt
+  - Sprache (DE/EN) – alle Texte liegen in ui_texts.json
 
 Die Sprachdatei ui_texts.json wird beim ersten Start automatisch
 aus DEFAULT_TEXTS erzeugt und kann frei editiert/erweitert werden.
@@ -40,8 +41,8 @@ DEFAULT_TEXTS = {
     "de": {
         "title": "Meer-Verschmutzungs-Detektor",
         "language": "Sprache",
-        "algorithm": "Algorithmus",
-        "region": "Gebiet",
+        "algorithm": "Analyse",
+        "region": "Gebiet & Zeitraum",
         "mode_overview": "Gesamtuebersicht (alle Indizes)",
         "mode_algae": "Algenbluete (NDCI)",
         "mode_turbidity": "Truebung (NDTI)",
@@ -71,8 +72,8 @@ DEFAULT_TEXTS = {
     "en": {
         "title": "Marine Pollution Detector",
         "language": "Language",
-        "algorithm": "Algorithm",
-        "region": "Region",
+        "algorithm": "Analysis",
+        "region": "Region & Time",
         "mode_overview": "Overview (all indices)",
         "mode_algae": "Algae bloom (NDCI)",
         "mode_turbidity": "Turbidity (NDTI)",
@@ -110,11 +111,28 @@ def lade_texte():
         return DEFAULT_TEXTS
     with open(TEXT_DATEI, encoding="utf-8") as f:
         texte = json.load(f)
-    # Sicherstellen, dass mindestens DE/EN existieren
     for sprache, eintraege in DEFAULT_TEXTS.items():
         texte.setdefault(sprache, eintraege)
     return texte
 
+
+# ----------------------------------------------------------------------------
+# Farbwelt (Maritim-Blau)
+# ----------------------------------------------------------------------------
+
+FARBEN = {
+    "fenster":    "#0a1f38",   # dunkles Marineblau (Hintergrund)
+    "karte":      "#123154",   # Karten-Hintergrund
+    "karte_rand": "#1f4a7a",   # feiner Kartenrand
+    "kopf":       "#0d2846",   # Kopfzeile
+    "eingabe":    "#0c2340",   # Eingabefelder
+    "akzent":     "#2f9bff",   # leuchtendes Ozeanblau (Buttons/Auswahl)
+    "akzent_hell": "#5fb2ff",  # Hover
+    "text":       "#e8f2fc",   # Haupttext
+    "text_schwach": "#8fb3d4", # Beschriftungen
+    "erfolg":     "#3fd68d",
+    "fehler":     "#ff6b6b",
+}
 
 # ----------------------------------------------------------------------------
 # Analyselogik (token-frei, AWS STAC)
@@ -260,6 +278,82 @@ def analysiere(bbox, von, bis, wolke, modus, log, texts):
 
 
 # ----------------------------------------------------------------------------
+# Design-Helfer: runde Karten und runde Buttons
+# ----------------------------------------------------------------------------
+
+def _runde_ecken(canvas, x1, y1, x2, y2, r, **kw):
+    """Zeichnet ein Rechteck mit runden Ecken (Polygon mit smooth=True)."""
+    punkte = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+              x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+              x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return canvas.create_polygon(punkte, smooth=True, **kw)
+
+
+class Karte(tk.Canvas):
+    """Karte mit runden Ecken, farbigem Titelbalken und Innenbereich."""
+
+    TITEL_HOEHE = 36
+    POLSTER = 14
+
+    def __init__(self, parent):
+        super().__init__(parent, bg=FARBEN["fenster"], highlightthickness=0)
+        self.innen = tk.Frame(self, bg=FARBEN["karte"])
+        self._titel_id = self.create_text(
+            18, self.TITEL_HOEHE // 2, anchor="w",
+            fill=FARBEN["text"], font=("Segoe UI", 11, "bold"))
+        self._fenster_id = self.create_window(
+            0, 0, window=self.innen, anchor="nw")
+        self.innen.bind("<Configure>", self._anpassen)
+
+    def titel_setzen(self, text):
+        self.itemconfig(self._titel_id, text=text)
+
+    def _anpassen(self, _event=None):
+        breite = self.innen.winfo_reqwidth() + 2 * self.POLSTER
+        hoehe = (self.innen.winfo_reqheight() + self.TITEL_HOEHE
+                 + self.POLSTER)
+        self.config(width=breite, height=hoehe)
+        _runde_ecken(self, 1, 1, breite - 1, hoehe - 1, 16,
+                     fill=FARBEN["karte"], outline=FARBEN["karte_rand"])
+        self.tag_lower("all")
+        # Titel und Innenfenster ueber den gezeichneten Hintergrund legen
+        self.tag_raise(self._titel_id)
+        self.tag_raise(self._fenster_id)
+        self.coords(self._titel_id, 18, self.TITEL_HOEHE // 2)
+        self.coords(self._fenster_id, self.POLSTER, self.TITEL_HOEHE)
+        # Rahmen erneut ueber alles heben ist nicht noetig: Polygon liegt unten
+
+
+class RunderKnopf(tk.Canvas):
+    """Runder Button mit Hover-Effekt."""
+
+    def __init__(self, parent, text, befehl, breite=200, hoehe=42):
+        super().__init__(parent, width=breite, height=hoehe,
+                         bg=parent["bg"], highlightthickness=0)
+        self.breite, self.hoehe = breite, hoehe
+        self.befehl = befehl
+        self._id = _runde_ecken(self, 1, 1, breite - 1, hoehe - 1, hoehe // 2,
+                                fill=FARBEN["akzent"], outline="")
+        self._text = self.create_text(breite // 2, hoehe // 2, text=text,
+                                      fill="white",
+                                      font=("Segoe UI", 10, "bold"))
+        for widget in (self,):
+            widget.bind("<Button-1>", self._klick)
+            widget.bind("<Enter>", lambda e: self._hover(True))
+            widget.bind("<Leave>", lambda e: self._hover(False))
+
+    def text_setzen(self, text):
+        self.itemconfig(self._text, text=text)
+
+    def _hover(self, an):
+        self.itemconfig(self._id, fill=FARBEN["akzent_hell"] if an else FARBEN["akzent"])
+        self.config(cursor="hand2" if an else "")
+
+    def _klick(self, _event):
+        self.befehl()
+
+
+# ----------------------------------------------------------------------------
 # GUI
 # ----------------------------------------------------------------------------
 
@@ -271,56 +365,99 @@ class App:
         self.sprache.trace_add("write", lambda *_: self.texte_setzen())
         self.laeuft = False
 
+        self._design_einstellen()
         self.root.title(self.texte["de"]["title"])
+        self.root.configure(bg=FARBEN["fenster"])
         self.fenster()
+
+    def _design_einstellen(self):
+        """ttk-Widgets (Combobox/Entry) an die blaue Farbwelt anpassen."""
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("Blau.TCombobox",
+                        fieldbackground=FARBEN["eingabe"],
+                        background=FARBEN["karte"],
+                        foreground=FARBEN["text"],
+                        arrowcolor=FARBEN["akzent"],
+                        bordercolor=FARBEN["karte_rand"],
+                        lightcolor=FARBEN["karte_rand"],
+                        darkcolor=FARBEN["karte_rand"])
+        style.configure("Blau.TEntry",
+                        fieldbackground=FARBEN["eingabe"],
+                        foreground=FARBEN["text"],
+                        insertcolor=FARBEN["text"],
+                        bordercolor=FARBEN["karte_rand"],
+                        lightcolor=FARBEN["karte_rand"],
+                        darkcolor=FARBEN["karte_rand"])
+        # Dropdown-Listen der Comboboxen (muesssen via Option-Datenbank sein)
+        self.root.option_add("*TCombobox*Listbox*Background", FARBEN["eingabe"])
+        self.root.option_add("*TCombobox*Listbox*Foreground", FARBEN["text"])
+        self.root.option_add("*TCombobox*Listbox*selectBackground", FARBEN["akzent"])
+        self.root.option_add("*TCombobox*Listbox*selectForeground", "white")
 
     # ---------- Oberflaeche ----------
 
     def fenster(self):
-        self.frame = ttk.Frame(self.root, padding=15)
-        self.frame.pack(fill="both", expand=True)
+        kopf = tk.Frame(self.root, bg=FARBEN["kopf"])
+        kopf.pack(fill="x", padx=0, pady=0)
+        self.titel_label = tk.Label(
+            kopf, bg=FARBEN["kopf"], fg=FARBEN["text"],
+            font=("Segoe UI", 16, "bold"), pady=14)
+        self.titel_label.pack(side="left", padx=18)
 
-        self.lbl_sprache = ttk.Label(self.frame)
+        self.lbl_sprache = tk.Label(kopf, bg=FARBEN["kopf"],
+                                    fg=FARBEN["text_schwach"])
+        self.lbl_sprache.pack(side="left", padx=(24, 6))
         self.cb_sprache = ttk.Combobox(
-            self.frame, textvariable=self.sprache,
-            values=sorted(self.texte.keys()), state="readonly", width=6)
+            kopf, textvariable=self.sprache, style="Blau.TCombobox",
+            values=sorted(self.texte.keys()), state="readonly", width=5)
+        self.cb_sprache.pack(side="left")
 
-        self.lbl_algorithmus = ttk.Label(self.frame)
-        self.modus = tk.StringVar(value="overview")
+        # --- Karte 1: Analyse (Algorithmus) ---
+        self.karte_algo = Karte(self.root)
+        self.karte_algo.pack(fill="x", padx=18, pady=(18, 8))
+        self.modus = tk.StringVar()
         self.cb_modus = ttk.Combobox(
-            self.frame, textvariable=self.modus, state="readonly", width=32)
+            self.karte_algo.innen, textvariable=self.modus,
+            style="Blau.TCombobox", state="readonly", width=34)
+        self.cb_modus.pack(anchor="w", padx=4, pady=4)
 
-        self.lbl_gebiet = ttk.Label(self.frame)
-        self.gebiet = tk.StringVar(value="ostsee")
-        self.cb_gebiet = ttk.Combobox(
-            self.frame, textvariable=self.gebiet, state="readonly", width=32)
+        # --- Karte 2: Gebiet & Zeitraum ---
+        self.karte_gebiet = Karte(self.root)
+        self.karte_gebiet.pack(fill="x", padx=18, pady=8)
+
+        g = self.karte_gebiet.innen
+        g.columnconfigure(1, weight=1)
+
+        self.lbl_gebiet = tk.Label(g, bg=FARBEN["karte"],
+                                   fg=FARBEN["text_schwach"])
+        self.gebiet = tk.StringVar()
+        self.cb_gebiet = ttk.Combobox(g, textvariable=self.gebiet,
+                                      style="Blau.TCombobox",
+                                      state="readonly", width=34)
         self.cb_gebiet.bind("<<ComboboxSelected>>", self._bbox_umschalten)
 
-        self.lbl_bbox = ttk.Label(self.frame)
-        self.ent_bbox = ttk.Entry(self.frame, width=36)
+        self.lbl_bbox = tk.Label(g, bg=FARBEN["karte"],
+                                 fg=FARBEN["text_schwach"])
+        self.ent_bbox = ttk.Entry(g, style="Blau.TEntry", width=37)
         self.ent_bbox.insert(0, ", ".join(str(x) for x in REGIONEN["ostsee"]))
 
-        self.lbl_von = ttk.Label(self.frame)
-        self.ent_von = ttk.Entry(self.frame, width=12)
+        self.lbl_von = tk.Label(g, bg=FARBEN["karte"],
+                                fg=FARBEN["text_schwach"])
+        self.ent_von = ttk.Entry(g, style="Blau.TEntry", width=12)
         self.ent_von.insert(0, "2026-06-01")
 
-        self.lbl_bis = ttk.Label(self.frame)
-        self.ent_bis = ttk.Entry(self.frame, width=12)
+        self.lbl_bis = tk.Label(g, bg=FARBEN["karte"],
+                                fg=FARBEN["text_schwach"])
+        self.ent_bis = ttk.Entry(g, style="Blau.TEntry", width=12)
         self.ent_bis.insert(0, "2026-09-30")
 
-        self.lbl_wolken = ttk.Label(self.frame)
-        self.ent_wolken = ttk.Entry(self.frame, width=6)
+        self.lbl_wolken = tk.Label(g, bg=FARBEN["karte"],
+                                   fg=FARBEN["text_schwach"])
+        self.ent_wolken = ttk.Entry(g, style="Blau.TEntry", width=6)
         self.ent_wolken.insert(0, "20")
 
-        self.btn_start = ttk.Button(self.frame, command=self.starten)
-        self.status = ttk.Label(self.frame, text="")
-
-        self.ergebnis = tk.Text(self.frame, height=4, width=60, state="disabled")
-        self.bild_label = ttk.Label(self.frame)
-
         zeilen = [
-            (self.lbl_sprache, self.cb_sprache),
-            (self.lbl_algorithmus, self.cb_modus),
             (self.lbl_gebiet, self.cb_gebiet),
             (self.lbl_bbox, self.ent_bbox),
             (self.lbl_von, self.ent_von),
@@ -328,32 +465,41 @@ class App:
             (self.lbl_wolken, self.ent_wolken),
         ]
         for zeile, (label, widget) in enumerate(zeilen):
-            label.grid(row=zeile, column=0, sticky="w", pady=3, padx=(0, 10))
-            widget.grid(row=zeile, column=1, sticky="w", pady=3)
+            label.grid(row=zeile, column=0, sticky="w", pady=4, padx=(4, 12))
+            widget.grid(row=zeile, column=1, sticky="w", pady=4)
 
-        self.btn_start.grid(row=len(zeilen), column=0, columnspan=2,
-                            sticky="w", pady=(10, 3))
-        self.status.grid(row=len(zeilen) + 1, column=0, columnspan=2, sticky="w")
-        self.ergebnis.grid(row=len(zeilen) + 2, column=0, columnspan=2,
-                           sticky="we", pady=(8, 0))
-        self.bild_label.grid(row=len(zeilen) + 3, column=0, columnspan=2, pady=8)
+        # --- Start-Button, Status, Ergebnis ---
+        leiste = tk.Frame(self.root, bg=FARBEN["fenster"])
+        leiste.pack(fill="x", padx=18, pady=(8, 4))
+        self.btn_start = RunderKnopf(leiste, "", self.starten)
+        self.btn_start.pack(side="left")
+        self.status = tk.Label(leiste, bg=FARBEN["fenster"],
+                               fg=FARBEN["text_schwach"], anchor="w")
+        self.status.pack(side="left", padx=14)
 
-        self.frame.columnconfigure(1, weight=1)
+        self.ergebnis = tk.Text(self.root, height=4, width=68,
+                                bg=FARBEN["karte"], fg=FARBEN["text"],
+                                relief="flat", state="disabled",
+                                font=("Segoe UI", 10))
+        self.ergebnis.pack(padx=18, pady=(4, 8), fill="x")
+
+        self.bild_label = tk.Label(self.root, bg=FARBEN["fenster"])
+        self.bild_label.pack(pady=(0, 18))
+
         self.texte_setzen()
 
     def texte_setzen(self):
         """Alle UI-Texte auf die gewaehlte Sprache umstellen."""
         t = self.texte.get(self.sprache.get(), self.texte["de"])
         self.root.title(t["title"])
+        self.titel_label.config(text=t["title"])
         self.lbl_sprache.config(text=t["language"])
-        self.lbl_algorithmus.config(text=t["algorithm"])
-        self.lbl_gebiet.config(text=t["region"])
-        self.lbl_bbox.config(text=t["bbox_hint"])
-        self.lbl_von.config(text=t["date_from"])
-        self.lbl_bis.config(text=t["date_to"])
-        self.lbl_wolken.config(text=t["clouds"])
-        self.btn_start.config(text=t["start"])
 
+        # Karten-Ueberschriften
+        self.karte_algo.titel_setzen(t["algorithm"])
+        self.karte_gebiet.titel_setzen(t["region"])
+
+        # Werte der Modus-/Gebietsauswahl uebersetzen (Key bleibt erhalten)
         self.cb_modus.config(values=[
             t["mode_overview"], t["mode_algae"], t["mode_turbidity"]])
         self.cb_modus.set({
@@ -371,6 +517,13 @@ class App:
             "custom": t["region_custom"],
         }[self.gebiet.get() if self.gebiet.get() in
           ("ostsee", "nordsee", "custom") else "ostsee"])
+
+        self.lbl_gebiet.config(text=t["region"].split(" &")[0])
+        self.lbl_bbox.config(text=t["bbox_hint"])
+        self.lbl_von.config(text=t["date_from"])
+        self.lbl_bis.config(text=t["date_to"])
+        self.lbl_wolken.config(text=t["clouds"])
+        self.btn_start.text_setzen(t["start"])
 
     def _bbox_umschalten(self, _=None):
         t = self.texte.get(self.sprache.get(), self.texte["de"])
@@ -412,7 +565,6 @@ class App:
             return
 
         self.laeuft = True
-        self.btn_start.config(state="disabled")
         threading.Thread(
             target=self._analyse_thread,
             args=(bbox, self.ent_von.get().strip(), self.ent_bis.get().strip(),
@@ -434,16 +586,14 @@ class App:
         self.ergebnis.delete("1.0", "end")
         self.ergebnis.insert("1.0", f"{t['summary']}:\n{zusammenfassung}")
         self.ergebnis.config(state="disabled")
-        self.status.config(text=t["status_done"])
+        self.status.config(text=t["status_done"], fg=FARBEN["erfolg"])
         self._bild_zeigen(png_pfad)
         self.laeuft = False
-        self.btn_start.config(state="normal")
 
     def _fehler(self, fehler, t):
-        self.status.config(text=t["status_error"])
+        self.status.config(text=t["status_error"], fg=FARBEN["fehler"])
         messagebox.showerror(t["status_error"], fehler)
         self.laeuft = False
-        self.btn_start.config(state="normal")
 
     def _bild_zeigen(self, pfad):
         bild = tk.PhotoImage(file=pfad)
