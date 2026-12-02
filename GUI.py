@@ -28,7 +28,7 @@ import tkinter as tk
 import customtkinter as ctk
 
 from analyse_s2 import REGIONEN, analysiere_s2
-from analyse_s1 import oel_analyse
+from analyse_s1 import oel_analyse, hole_token, LoginNoetig
 from analyse_time import analysiere_zeitreihe
 
 # ----------------------------------------------------------------------------
@@ -76,6 +76,13 @@ DEFAULT_TEXTS = {
         "wind": "Wind",
         "wind_calm": "Zu wenig Wind (< 3 m/s): See glatt – dunkle Flecken sind wahrscheinlich KEIN Oel",
         "wind_unknown": "Wind unbekannt – Ergebnis mit Vorsicht",
+        "login_title": "CDSE-Anmeldung",
+        "login_info": "Die Oel-Detektion benoetigt einen kostenlosen Copernicus-Account (dataspace.copernicus.eu). Die Anmeldung gilt fuer die gesamte Sitzung, Passwoerter werden nicht gespeichert.",
+        "login_user": "Benutzername / E-Mail",
+        "login_pass": "Passwort",
+        "login_totp": "2FA-Code (falls aktiviert)",
+        "login_ok": "Anmelden",
+        "login_failed": "Anmeldung fehlgeschlagen – Eingaben pruefen.",
         "hint": "Hinweis",
         "hint_running": "Analyse laeuft bereits."
     },
@@ -117,6 +124,13 @@ DEFAULT_TEXTS = {
         "wind": "Wind",
         "wind_calm": "Too little wind (< 3 m/s): calm sea – dark spots are probably NOT oil",
         "wind_unknown": "Wind unknown – interpret with care",
+        "login_title": "CDSE Login",
+        "login_info": "Oil detection requires a free Copernicus account (dataspace.copernicus.eu). The login lasts for the session; passwords are never stored.",
+        "login_user": "Username / e-mail",
+        "login_pass": "Password",
+        "login_totp": "2FA code (if enabled)",
+        "login_ok": "Log in",
+        "login_failed": "Login failed – check your input.",
         "hint": "Hint",
         "hint_running": "Analysis already running."
     }
@@ -422,6 +436,10 @@ class App(ctk.CTk):
                                          self._log, t, fort)
             zusammenfassung, png_pfad = ergebnis
             self.after(0, self._fertig, zusammenfassung, png_pfad, t)
+        except LoginNoetig:
+            # Kein gueltiger Token -> Anmeldedialog zeigen, dann erneut starten
+            self.after(0, self._login_dialog,
+                       (bbox, von, bis, wolke, modus, t, fort))
         except Exception as e:
             fehler = "".join(traceback.format_exception_only(type(e), e)).strip()
             self.after(0, self._fehler, fehler, t)
@@ -435,6 +453,48 @@ class App(ctk.CTk):
         self._bild_zeigen(png_pfad)
         self.laeuft = False
         self.btn_start.configure(state="normal")
+
+    def _login_dialog(self, args):
+        """Anmeldedialog fuer CDSE (wird nur beim Oel-Modus benoetigt)."""
+        t = self.texte.get(self.sprache.get(), self.texte["de"])
+        dialog = ctk.CTkToplevel(self)
+        dialog.title(t["login_title"])
+        dialog.geometry("400x300")
+        dialog.grab_set()  # modal: Hintergrund blockieren
+
+        ctk.CTkLabel(dialog, text=t["login_info"], wraplength=350,
+                     justify="left").pack(padx=16, pady=(14, 6))
+        ent_user = ctk.CTkEntry(dialog, width=310,
+                                placeholder_text=t["login_user"])
+        ent_user.pack(pady=4)
+        ent_pass = ctk.CTkEntry(dialog, width=310, show="*",
+                                placeholder_text=t["login_pass"])
+        ent_pass.pack(pady=4)
+        ent_totp = ctk.CTkEntry(dialog, width=310,
+                                placeholder_text=t["login_totp"])
+        ent_totp.pack(pady=4)
+        fehler = ctk.CTkLabel(dialog, text="", text_color=FARBEN["fehler"])
+        fehler.pack()
+
+        def ok(_event=None):
+            login = {"benutzer": ent_user.get().strip(),
+                     "passwort": ent_pass.get(),
+                     "totp": ent_totp.get().strip() or None}
+            if not login["benutzer"] or not login["passwort"]:
+                fehler.configure(text=t["login_failed"])
+                return
+            try:
+                hole_token(login)  # Token holen + cachen
+            except Exception:
+                fehler.configure(text=t["login_failed"])
+                return
+            dialog.destroy()
+            # Analyse mit jetzt gueltigem Token erneut starten
+            threading.Thread(target=self._analyse_thread, args=args,
+                             daemon=True).start()
+
+        ctk.CTkButton(dialog, text=t["login_ok"], command=ok).pack(pady=10)
+        dialog.bind("<Return>", ok)
 
     def _fehler(self, fehler, t):
         self.status.configure(text=t["status_error"],

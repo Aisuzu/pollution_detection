@@ -6,8 +6,11 @@ Wird von meer_gui.py importiert, kann auch standalone genutzt werden.
 Hintergrund: Oelfilme daempfen die Kruemmungswellen der Meeresoberflaeche
 und erscheinen im Radar (VV) als dunkle, glatte Flecken. Die token-freie
 RTC-Kollektion auf AWS deckt nur LAND ab, deshalb laeuft dieser Modus
-ueber die CDSE Process API (Kollektion sentinel-1-grd) – benoetigt also
-CDSE_CLIENT_ID und CDSE_CLIENT_SECRET als Umgebungsvariablen (.env).
+ueber die CDSE Process API (Kollektion sentinel-1-grd). Die Anmeldung
+erfolgt per OAuth2-Passwort-Flow: hole_token() nimmt CDSE-Benutzername
+und Passwort (inkl. optionalem 2FA-Code), cacht den Access-Token lokal
+(ablaufbasiert, NIE die Passwoerter) und wirft LoginNoetig, wenn sich
+der User anmelden muss (das GUI zeigt daraufhin einen Anmeldedialog).
 
 Wichtig: Das Verfahren liefert VERDACHTSFLAECHEN, keine Beweise – auch
 windarme Zonen, Biofilme oder Suesswassereintraege erzeugen dunkle Flecken.
@@ -16,21 +19,67 @@ Installation:
   pip install requests rasterio matplotlib numpy
 """
 
+import json
 import os
-from pathlib import Path
-from dotenv import load_dotenv
+import time
 
 import requests
 import numpy as np
 import rasterio
-
-load_dotenv(Path(__file__).parent / ".env")
 
 TOKEN_URL = ("https://identity.dataspace.copernicus.eu/auth/realms/CDSE/"
              "protocol/openid-connect/token")
 PROCESS_URL = "https://sh.dataspace.copernicus.eu/api/v1/process"
 KATALOG_URL = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products"
 WIND_MIN_MS = 3.0  # darunter ist die See glatt -> dunkle Flecken unzuverlaessig
+
+# Cache fuer den Access-Token (NUR Token + Ablaufzeit – keine Passwoerter!)
+TOKEN_CACHE_DATEI = ".meer_token_cache.json"
+
+
+class LoginNoetig(Exception):
+    """Wird geworfen, wenn kein gueltiger Token vorliegt und sich
+    der User (neu) anmelden muss – das GUI zeigt daraufhin den Dialog."""
+
+
+def hole_token(login_daten=None):
+    """Access-Token holen: 1. aus dem Cache, 2. per Passwort-Flow.
+
+    login_daten: {"benutzer": ..., "passwort": ..., "totp": ... oder None}
+    Ohne login_daten und ohne gueltigen Cache wird LoginNoetig geworfen.
+    """
+    # 1. Gueltigen Token aus dem Cache lesen
+    if os.path.exists(TOKEN_CACHE_DATEI):
+        try:
+            with open(TOKEN_CACHE_DATEI, encoding="utf-8") as f:
+                cache = json.load(f)
+            if cache.get("ablauf", 0) > time.time() + 60:
+                return cache["token"]
+        except Exception:
+            pass  # defekter Cache -> neu anmelden
+
+    # 2. Passwort-Flow (client_id=cdse-public, offizieller CDSE-Weg)
+    if not login_daten:
+        raise LoginNoetig("Kein gueltiger Token – Anmeldung noetig.")
+    daten = {
+        "grant_type": "password",
+        "client_id": "cdse-public",
+        "username": login_daten["benutzer"],
+        "password": login_daten["passwort"],
+    }
+    if login_daten.get("totp"):
+        daten["totp"] = login_daten["totp"]
+    resp = requests.post(TOKEN_URL, data=daten, timeout=30)
+    if resp.status_code != 200:
+        raise RuntimeError("Anmeldung bei CDSE fehlgeschlagen "
+                           f"(HTTP {resp.status_code}) – Benutzername, "
+                           "Passwort und 2FA-Code pruefen.")
+    antwort = resp.json()
+    token = antwort["access_token"]
+    ablauf = time.time() + antwort.get("expires_in", 3600) - 120
+    with open(TOKEN_CACHE_DATEI, "w", encoding="utf-8") as f:
+        json.dump({"token": token, "ablauf": ablauf}, f)
+    return token
 
 
 def neueste_s1_szene(bbox, von, bis):
@@ -83,22 +132,12 @@ def wind_geschwindigkeit(aufnahme_zeit, lat, lon):
 
 
 def hole_s1_vv_cdse(bbox, von, bis):
-    """Holt Sentinel-1 VV-Radar (dB, orthorektifiziert) via CDSE Process API."""
-    client_id = os.getenv("CDSE_CLIENT_ID")
-    client_secret = os.getenv("CDSE_CLIENT_SECRET")
-    if not client_id or not client_secret:
-        raise RuntimeError(
-            "Die Oel-Detektion auf See benoetigt Sentinel-1-GRD via CDSE. "
-            "Bitte CDSE_CLIENT_ID und CDSE_CLIENT_SECRET setzen "
-            "(Umgebungsvariablen oder .env-Datei).")
+    """Holt Sentinel-1 VV-Radar (dB, orthorektifiziert) via CDSE Process API.
 
-    token_resp = requests.post(
-        TOKEN_URL,
-        data={"grant_type": "client_credentials",
-              "client_id": client_id, "client_secret": client_secret},
-        timeout=30)
-    token_resp.raise_for_status()
-    token = token_resp.json()["access_token"]
+    Meldet sich bei Bedarf selbst an (Passwort-Flow via hole_token);
+    ohne Anmeldedaten wirft hole_token LoginNoetig.
+    """
+    token = hole_token()
 
     evalscript = """
     //VERSION=3
@@ -223,7 +262,8 @@ def oel_analyse(bbox, von, bis, log, texts, fortschritt=None):
 
 
 if __name__ == "__main__":
-    # Standalone-Test ohne GUI (benoetigt CDSE-Credentials)
+    # Standalone-Test ohne GUI: fragt interaktiv nach der CDSE-Anmeldung
+    import getpass
     from analyse_s2 import REGIONEN
     TEXTS = {
         "status_load": "Lade Radar ...", "status_calc": "Berechne ...",
@@ -234,5 +274,12 @@ if __name__ == "__main__":
         "wind_calm": "Zu wenig Wind – dunkle Flecken wahrscheinlich kein Oel",
         "wind_unknown": "Wind unbekannt",
     }
-    print(oel_analyse(REGIONEN["ostsee"], "2026-08-01", "2026-09-30",
-                      print, TEXTS))
+    try:
+        print(oel_analyse(REGIONEN["ostsee"], "2026-08-01", "2026-09-30",
+                          print, TEXTS))
+    except LoginNoetig:
+        login = {"benutzer": input("CDSE-Benutzername/E-Mail: "),
+                 "passwort": getpass.getpass("CDSE-Passwort: ")}
+        hole_token(login)
+        print(oel_analyse(REGIONEN["ostsee"], "2026-08-01", "2026-09-30",
+                          print, TEXTS))
