@@ -29,6 +29,7 @@ import customtkinter as ctk
 
 from analyse_s2 import REGIONEN, analysiere_s2
 from analyse_s1 import oel_analyse
+from analyse_time import analysiere_zeitreihe
 
 # ----------------------------------------------------------------------------
 # Sprachdatei (i18n)
@@ -46,6 +47,11 @@ DEFAULT_TEXTS = {
         "mode_algae": "Algenbluete (NDCI)",
         "mode_turbidity": "Truebung (NDTI)",
         "mode_oil": "Oelfilm / dunkle Flecken (Sentinel-1)",
+        "mode_ts": "Zeitreihe / Trend (Sentinel-2)",
+        "ts_title": "Verschmutzungs-Trend",
+        "trend_rising": "Trend: steigend",
+        "trend_falling": "Trend: fallend",
+        "trend_stable": "Trend: stabil",
         "oil_summary": "Verdachtsflaechen (dunkle Flecken) im Radarbild",
         "region_ostsee": "Ostsee / Eckernfoerde",
         "region_nordsee": "Nordsee / Jadebusen",
@@ -82,6 +88,11 @@ DEFAULT_TEXTS = {
         "mode_algae": "Algae bloom (NDCI)",
         "mode_turbidity": "Turbidity (NDTI)",
         "mode_oil": "Oil film / dark spots (Sentinel-1)",
+        "mode_ts": "Time series / trend (Sentinel-2)",
+        "ts_title": "Pollution trend",
+        "trend_rising": "Trend: increasing",
+        "trend_falling": "Trend: decreasing",
+        "trend_stable": "Trend: stable",
         "oil_summary": "Suspect areas (dark spots) in radar image",
         "region_ostsee": "Baltic Sea / Eckernfoerde",
         "region_nordsee": "North Sea / Jadebusen",
@@ -178,7 +189,7 @@ class App(ctk.CTk):
             text_color=FARBEN["text"], border_color="#1f4a7a")
         self.cb_sprache.pack(side="left")
 
-        # --- Karte 1: Analyse (Algorithmus) ---
+        # --- Karte 1: Analyse (Radiobuttons, getrennt nach Satellit) ---
         algo_rahmen = ctk.CTkFrame(self, fg_color=FARBEN["karte"],
                                   corner_radius=16, border_width=1,
                                   border_color="#1f4a7a")
@@ -189,13 +200,38 @@ class App(ctk.CTk):
         algo_inhalt = ctk.CTkFrame(algo_rahmen, fg_color="transparent")
         algo_inhalt.pack(fill="x", padx=14, pady=(2, 12))
 
-        self.modus = ctk.StringVar()
-        self.cb_modus = ctk.CTkComboBox(
-            algo_inhalt, variable=self.modus, state="readonly",
-            values=[], width=340, fg_color=FARBEN["fenster"],
-            button_color=FARBEN["akzent"], text_color=FARBEN["text"],
-            border_color="#1f4a7a")
-        self.cb_modus.pack(anchor="w")
+        self.modus = ctk.StringVar(value="overview")
+        self.radios = []  # (Widget, Textschluessel) fuer den Sprachwechsel
+
+        def radio_gruppe(parent, kopf):
+            gruppe = ctk.CTkFrame(parent, fg_color=FARBEN["fenster"],
+                                  corner_radius=12)
+            gruppe.pack(side="left", padx=(0, 12), fill="y")
+            ctk.CTkLabel(gruppe, text=kopf,
+                         font=ctk.CTkFont(size=12, weight="bold"),
+                         text_color=FARBEN["akzent"]).pack(
+                anchor="w", padx=14, pady=(10, 2))
+            return gruppe
+
+        # Gruppe Sentinel-2 (token-frei)
+        g2 = radio_gruppe(algo_inhalt, "Sentinel-2")
+        for schluessel, wert in (("mode_overview", "overview"),
+                                 ("mode_algae", "algae"),
+                                 ("mode_turbidity", "turbidity"),
+                                 ("mode_ts", "ts")):
+            rb = ctk.CTkRadioButton(
+                g2, text="", variable=self.modus, value=wert,
+                fg_color=FARBEN["akzent"], text_color=FARBEN["text"])
+            rb.pack(anchor="w", padx=14, pady=3)
+            self.radios.append((rb, schluessel))
+
+        # Gruppe Sentinel-1 (CDSE-Credentials noetig)
+        g1 = radio_gruppe(algo_inhalt, "Sentinel-1")
+        rb = ctk.CTkRadioButton(
+            g1, text="", variable=self.modus, value="oil",
+            fg_color=FARBEN["akzent"], text_color=FARBEN["text"])
+        rb.pack(anchor="w", padx=14, pady=3)
+        self.radios.append((rb, "mode_oil"))
 
         # --- Karte 2: Gebiet & Zeitraum ---
         gebiet_rahmen = ctk.CTkFrame(self, fg_color=FARBEN["karte"],
@@ -277,6 +313,13 @@ class App(ctk.CTk):
                                    text_color=FARBEN["text_schwach"])
         self.status.pack(side="left", padx=14)
 
+        # Fortschrittsbalken (0..1, gefuellt von den Analyse-Modulen)
+        self.progress = ctk.CTkProgressBar(
+            self, height=10, progress_color=FARBEN["akzent"],
+            fg_color=FARBEN["karte"], corner_radius=5)
+        self.progress.set(0)
+        self.progress.pack(fill="x", padx=18, pady=(0, 4))
+
         self.ergebnis = ctk.CTkTextbox(self, height=110,
                                        fg_color=FARBEN["karte"],
                                        corner_radius=12,
@@ -297,16 +340,9 @@ class App(ctk.CTk):
         self.titel_algo.configure(text=t["algorithm"])
         self.titel_gebiet.configure(text=t["region"])
 
-        self.cb_modus.configure(values=[
-            t["mode_overview"], t["mode_algae"], t["mode_turbidity"],
-            t["mode_oil"]])
-        self.cb_modus.set({
-            "overview": t["mode_overview"],
-            "algae": t["mode_algae"],
-            "turbidity": t["mode_turbidity"],
-            "oil": t["mode_oil"],
-        }[self.modus.get() if self.modus.get() in
-          ("overview", "algae", "turbidity", "oil") else "overview"])
+        # Radiobutton-Texte (Werte wie "overview"/"oil" bleiben erhalten)
+        for widget, schluessel in self.radios:
+            widget.configure(text=t[schluessel])
 
         self.cb_gebiet.configure(values=[
             t["region_ostsee"], t["region_nordsee"], t["region_custom"]])
@@ -340,14 +376,12 @@ class App(ctk.CTk):
     def _log(self, nachricht):
         self.after(0, lambda: self.status.configure(text=nachricht))
 
+    def _fortschritt(self, wert):
+        """Callback fuer die Analyse-Module (0..1), Thread-sicher."""
+        self.after(0, lambda: self.progress.set(min(1.0, max(0.0, wert))))
+
     def _modus_key(self, t):
-        if self.cb_modus.get() == t["mode_algae"]:
-            return "algae"
-        if self.cb_modus.get() == t["mode_turbidity"]:
-            return "turbidity"
-        if self.cb_modus.get() == t["mode_oil"]:
-            return "oil"
-        return "overview"
+        return self.modus.get()  # Radio-Wert ist gleichzeitig der Modus-Key
 
     def starten(self):
         if self.laeuft:
@@ -368,20 +402,24 @@ class App(ctk.CTk):
 
         self.laeuft = True
         self.btn_start.configure(state="disabled")
+        self._fortschritt(0)
         threading.Thread(
             target=self._analyse_thread,
             args=(bbox, self.ent_von.get().strip(), self.ent_bis.get().strip(),
-                  wolke, self._modus_key(t), t),
+                  wolke, self._modus_key(t), t, self._fortschritt),
             daemon=True,
         ).start()
 
-    def _analyse_thread(self, bbox, von, bis, wolke, modus, t):
+    def _analyse_thread(self, bbox, von, bis, wolke, modus, t, fort):
         try:
             if modus == "oil":
-                ergebnis = oel_analyse(bbox, von, bis, self._log, t)
+                ergebnis = oel_analyse(bbox, von, bis, self._log, t, fort)
+            elif modus == "ts":
+                ergebnis = analysiere_zeitreihe(bbox, von, bis, wolke,
+                                                self._log, t, fort)
             else:
                 ergebnis = analysiere_s2(bbox, von, bis, wolke, modus,
-                                         self._log, t)
+                                         self._log, t, fort)
             zusammenfassung, png_pfad = ergebnis
             self.after(0, self._fertig, zusammenfassung, png_pfad, t)
         except Exception as e:
@@ -393,6 +431,7 @@ class App(ctk.CTk):
         self.ergebnis.delete("1.0", "end")
         self.ergebnis.insert("1.0", f"{t['summary']}:\n{zusammenfassung}")
         self.status.configure(text=t["status_done"], text_color=FARBEN["erfolg"])
+        self.progress.set(1.0)
         self._bild_zeigen(png_pfad)
         self.laeuft = False
         self.btn_start.configure(state="normal")

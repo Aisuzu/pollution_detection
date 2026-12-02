@@ -77,33 +77,48 @@ def lese_bandfenster(href, bbox, zielform=None, nearest=False):
     return daten, transform, epsg
 
 
-def hole_baender(item, bbox, log=lambda m: print(m)):
-    """Laedt B02-B08 + SCL-Wolkenmaske, alles auf 10-m-Form resampelt."""
+def hole_baender(item, bbox, log=lambda m: print(m), fortschritt=None):
+    """Laedt B02-B08 + SCL-Wolkenmaske, alles auf 10-m-Form resampelt.
+
+    fortschritt: optionaler Callback (0..1), meldet den Stand je Band.
+    """
     baender, zielform, transform, epsg = {}, None, None, None
-    for band, asset in BAND_ASSETS.items():
+    gesamt = len(BAND_ASSETS) + 1  # + SCL
+    for nr, (band, asset) in enumerate(BAND_ASSETS.items(), 1):
         daten, transform, epsg = lese_bandfenster(
             item["assets"][asset]["href"], bbox, zielform)
         if zielform is None:
             zielform = daten.shape  # Referenzform aus dem 10-m-Band
         baender[band] = daten / 10000.0
+        if fortschritt:
+            fortschritt(0.2 + 0.6 * nr / gesamt)
     baender["SCL"], _, _ = lese_bandfenster(
         item["assets"]["scl"]["href"], bbox, zielform, nearest=True)
+    if fortschritt:
+        fortschritt(0.85)
     return baender, transform, epsg
 
 
-def analysiere_s2(bbox, von, bis, wolke, modus, log, texts):
+def analysiere_s2(bbox, von, bis, wolke, modus, log, texts, fortschritt=None):
     """Sentinel-2-Analyse. Liefert (zusammenfassung, png_pfad).
 
     modus: "overview" | "algae" | "turbidity"
+    fortschritt: optionaler Callback (0..1) fuer einen Fortschrittsbalken.
     """
     log(texts["status_search"])
+    if fortschritt:
+        fortschritt(0.05)
     item = suche_besteszene(bbox, f"{von}T00:00:00Z/{bis}T23:59:59Z",
                             wolke, log)
+    if fortschritt:
+        fortschritt(0.2)
 
     log(texts["status_load"])
-    baender, _, _ = hole_baender(item, bbox, log)
+    baender, _, _ = hole_baender(item, bbox, log, fortschritt)
 
     log(texts["status_calc"])
+    if fortschritt:
+        fortschritt(0.9)
     rot, gruen = baender["B04"], baender["B03"]
     b05, b08 = baender["B05"], baender["B08"]
     eps = 1e-9

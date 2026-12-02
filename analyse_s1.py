@@ -84,9 +84,8 @@ def wind_geschwindigkeit(aufnahme_zeit, lat, lon):
 
 def hole_s1_vv_cdse(bbox, von, bis):
     """Holt Sentinel-1 VV-Radar (dB, orthorektifiziert) via CDSE Process API."""
-    client_id = os.getenv("CLIENT_ID")
-    client_secret = os.getenv("CLIENT_SECRET")
-    print(client_id)
+    client_id = os.getenv("CDSE_CLIENT_ID")
+    client_secret = os.getenv("CDSE_CLIENT_SECRET")
     if not client_id or not client_secret:
         raise RuntimeError(
             "Die Oel-Detektion auf See benoetigt Sentinel-1-GRD via CDSE. "
@@ -141,7 +140,7 @@ def hole_s1_vv_cdse(bbox, von, bis):
     return baender[0], baender[1] == 1  # VV (dB), Gueltigkeitsmaske
 
 
-def oel_analyse(bbox, von, bis, log, texts):
+def oel_analyse(bbox, von, bis, log, texts, fortschritt=None):
     """Dunkle-Flecken-Detektion auf Sentinel-1 VV.
 
     1. Schwellwert auf die dunkelsten 5 % der Pixel
@@ -150,6 +149,8 @@ def oel_analyse(bbox, von, bis, log, texts):
        vereinzelter Speckle-Stoerpixel)
     """
     log(texts["status_search"])
+    if fortschritt:
+        fortschritt(0.1)
     aufnahme = neueste_s1_szene(bbox, von, bis)
     lat = (bbox[1] + bbox[3]) / 2
     lon = (bbox[0] + bbox[2]) / 2
@@ -158,9 +159,13 @@ def oel_analyse(bbox, von, bis, log, texts):
         f"Wind: {f'{wind:.1f} m/s' if wind is not None else 'unbekannt'}")
 
     log(texts["status_load"])
+    if fortschritt:
+        fortschritt(0.3)
     vv, gueltig = hole_s1_vv_cdse(bbox, von, bis)
 
     log(texts["status_calc"])
+    if fortschritt:
+        fortschritt(0.85)
     schwelle = np.percentile(vv[gueltig], 5)
     kandidaten = (vv < schwelle) & gueltig
 
