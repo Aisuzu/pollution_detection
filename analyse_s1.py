@@ -17,20 +17,76 @@ Installation:
 """
 
 import os
+from pathlib import Path
+from dotenv import load_dotenv
 
 import requests
 import numpy as np
 import rasterio
 
+load_dotenv(Path(__file__).parent / ".env")
+
 TOKEN_URL = ("https://identity.dataspace.copernicus.eu/auth/realms/CDSE/"
              "protocol/openid-connect/token")
 PROCESS_URL = "https://sh.dataspace.copernicus.eu/api/v1/process"
+KATALOG_URL = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products"
+WIND_MIN_MS = 3.0  # darunter ist die See glatt -> dunkle Flecken unzuverlaessig
+
+
+def neueste_s1_szene(bbox, von, bis):
+    """Findet die neueste Sentinel-1-GRD-Szene im Gebiet/Zeitraum
+    per CDSE-OData-Katalog (ohne Token). Liefert 'JJJJ-MM-TTTHH:MM'."""
+    w, s, o, n = bbox
+    polygon = f"POLYGON(({w} {s},{o} {s},{o} {n},{w} {n},{w} {s}))"
+    filter_ausdruck = (
+        "Collection/Name eq 'SENTINEL-1' "
+        f"and OData.CSC.Intersects(area=geography'SRID=4326;{polygon}') "
+        f"and ContentDate/Start ge {von}T00:00:00.000Z "
+        f"and ContentDate/Start le {bis}T23:59:59.000Z "
+        "and Attributes/OData.CSC.StringAttribute/any("
+        "att:att/Name eq 'productType' and "
+        "att/OData.CSC.StringAttribute/Value eq 'GRD')"
+    )
+    resp = requests.get(KATALOG_URL, params={
+        "$filter": filter_ausdruck,
+        "$orderby": "ContentDate/Start desc",
+        "$top": 1,
+    }, timeout=30)
+    resp.raise_for_status()
+    produkte = resp.json().get("value", [])
+    if not produkte:
+        raise RuntimeError("Keine Sentinel-1-Szene im Zeitraum/Gebiet gefunden.")
+    return produkte[0]["ContentDate"]["Start"][:16]
+
+
+def wind_geschwindigkeit(aufnahme_zeit, lat, lon):
+    """Windgeschwindigkeit (m/s) zur Aufnahmezeit via Open-Meteo (frei, ohne Key).
+
+    Liefert (wert_oder_None, tag). None heisst: keine Daten verfuegbar
+    (z. B. Aufnahme weniger als ~5 Tage zurueck – ERA5-Archiv hat Verzoegerung).
+    """
+    tag = aufnahme_zeit[:10]
+    stunde = int(aufnahme_zeit[11:13])
+    try:
+        resp = requests.get(
+            "https://archive-api.open-meteo.com/v1/archive",
+            params={"latitude": lat, "longitude": lon,
+                    "start_date": tag, "end_date": tag,
+                    "hourly": "wind_speed_10m"},
+            timeout=30)
+        stunden = resp.json().get("hourly", {}).get("wind_speed_10m", [])
+        if stunde < len(stunden) and stunden[stunde] is not None:
+            return float(stunden[stunde]), tag
+    except Exception:
+        pass
+    return None, tag
 
 
 def hole_s1_vv_cdse(bbox, von, bis):
     """Holt Sentinel-1 VV-Radar (dB, orthorektifiziert) via CDSE Process API."""
-    client_id = os.getenv("CDSE_CLIENT_ID")
-    client_secret = os.getenv("CDSE_CLIENT_SECRET")
+    client_id = os.getenv("CLIENT_ID")
+    client_secret = os.getenv("CLIENT_SECRET")
+    print(client_id)
     if not client_id or not client_secret:
         raise RuntimeError(
             "Die Oel-Detektion auf See benoetigt Sentinel-1-GRD via CDSE. "
@@ -93,6 +149,14 @@ def oel_analyse(bbox, von, bis, log, texts):
        Nachbarn ebenfalls Kandidaten sind (glatte Flecken statt
        vereinzelter Speckle-Stoerpixel)
     """
+    log(texts["status_search"])
+    aufnahme = neueste_s1_szene(bbox, von, bis)
+    lat = (bbox[1] + bbox[3]) / 2
+    lon = (bbox[0] + bbox[2]) / 2
+    wind, tag = wind_geschwindigkeit(aufnahme, lat, lon)
+    log(f"S1-Aufnahme: {aufnahme}, "
+        f"Wind: {f'{wind:.1f} m/s' if wind is not None else 'unbekannt'}")
+
     log(texts["status_load"])
     vv, gueltig = hole_s1_vv_cdse(bbox, von, bis)
 
@@ -109,10 +173,23 @@ def oel_analyse(bbox, von, bis, log, texts):
     flecken = kandidaten & (nachbarn >= 5)
 
     quote = 100 * flecken.sum() / (gueltig.sum() or 1)
+
+    # Wind-Korrektur: Bei zu wenig Wind ist die See von selbst glatt und
+    # erzeugt die gleiche dunkle Signatur wie Oel -> Ergebnis unzuverlaessig
+    if wind is None:
+        urteil = f"{texts['verdict_ok']} ({texts['wind_unknown']})"
+    elif wind < WIND_MIN_MS:
+        urteil = texts["wind_calm"]
+    else:
+        urteil = (texts["verdict_high"] if quote > 1 else texts["verdict_ok"])
+
+    wind_zeile = (f"{texts['wind']}: {wind:.1f} m/s"
+                  if wind is not None else f"{texts['wind']}: -")
     zusammenfassung = (
         f"{texts['oil_summary']}: {quote:.1f} %\n"
         f"VV-Schwelle: {schwelle:.1f} (relativ, dunkelste 5 %)\n"
-        f"--> {texts['verdict_high'] if quote > 1 else texts['verdict_ok']}"
+        f"Aufnahme: {aufnahme}, {wind_zeile}\n"
+        f"--> {urteil}"
     )
 
     # Karte: Radar grau + Verdachtsflaechen rot
@@ -145,8 +222,12 @@ if __name__ == "__main__":
     from analyse_s2 import REGIONEN
     TEXTS = {
         "status_load": "Lade Radar ...", "status_calc": "Berechne ...",
+        "status_search": "Suche ...",
         "oil_summary": "Verdachtsflaechen", "verdict_high": "Auffaellig",
         "verdict_ok": "Unauffaellig",
+        "wind": "Wind",
+        "wind_calm": "Zu wenig Wind – dunkle Flecken wahrscheinlich kein Oel",
+        "wind_unknown": "Wind unbekannt",
     }
     print(oel_analyse(REGIONEN["ostsee"], "2026-08-01", "2026-09-30",
                       print, TEXTS))

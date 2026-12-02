@@ -67,6 +67,9 @@ DEFAULT_TEXTS = {
         "verdict_medium": "Erhoehte Verschmutzungsanzeichen",
         "verdict_low": "Leichte lokale Anomalien",
         "verdict_ok": "Wasser weitgehend unauffaellig",
+        "wind": "Wind",
+        "wind_calm": "Zu wenig Wind (< 3 m/s): See glatt – dunkle Flecken sind wahrscheinlich KEIN Oel",
+        "wind_unknown": "Wind unbekannt – Ergebnis mit Vorsicht",
         "hint": "Hinweis",
         "hint_running": "Analyse laeuft bereits."
     },
@@ -100,6 +103,9 @@ DEFAULT_TEXTS = {
         "verdict_medium": "Elevated pollution indicators",
         "verdict_low": "Slight local anomalies",
         "verdict_ok": "Water largely unremarkable",
+        "wind": "Wind",
+        "wind_calm": "Too little wind (< 3 m/s): calm sea – dark spots are probably NOT oil",
+        "wind_unknown": "Wind unknown – interpret with care",
         "hint": "Hint",
         "hint_running": "Analysis already running."
     }
