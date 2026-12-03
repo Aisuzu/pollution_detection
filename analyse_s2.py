@@ -1,15 +1,15 @@
 """
-analyse_s2.py – Sentinel-2 L2A Analysen (token-frei, AWS STAC).
+analyse_s2.py – Sentinel-2 L2A analyses (token-free, AWS STAC).
 
-Wird von meer_gui.py importiert, kann aber auch standalone
-genutzt werden (siehe Beispiel unten).
+Imported by meer_gui.py, but can also be used standalone
+(see the example at the bottom).
 
-Analysen:
-  - overview : Gesamtuebersicht (NDCI + NDTI)
-  - algae    : Algenbluete (NDCI)
-  - turbidity: Truebung / Schwebstoffe (NDTI)
+Analyses:
+  - overview : combined view (NDCI + NDTI)
+  - algae    : algae blooms (NDCI)
+  - turbidity: turbidity / suspended matter (NDTI)
 
-Installation:
+Install:
   pip install requests rasterio matplotlib numpy
 """
 
@@ -23,177 +23,183 @@ from rasterio.enums import Resampling
 STAC_URL = "https://earth-search.aws.element84.com/v1/search"
 BAND_ASSETS = {"B02": "blue", "B03": "green", "B04": "red",
                "B05": "rededge1", "B08": "nir"}
-SCL_UNGUELTIG = {3, 8, 9, 10}
+# Sentinel-2 Scene Classification classes treated as unusable:
+# 3 = cloud shadow, 8 = cloud medium, 9 = cloud high, 10 = cirrus
+SCL_INVALID = {3, 8, 9, 10}
 
-# Gebiets-Presets (W, S, O, N – koennen vom GUI genutzt werden)
-REGIONEN = {
-    "ostsee": [9.83, 54.40, 9.95, 54.50],
-    "nordsee": [8.05, 53.85, 8.25, 53.95],
+# Region presets (W, S, E, N – used by the GUI as well)
+REGIONS = {
+    "baltic": [9.83, 54.40, 9.95, 54.50],     # Baltic Sea / Eckernfoerde
+    "north_sea": [8.05, 53.85, 8.25, 53.95],  # North Sea / Jadebusen
 }
 
 
-def suche_besteszene(bbox, zeitraum, max_wolke, log=lambda m: print(m)):
-    """Sucht in earth-search die Sentinel-2-Szene mit den wenigsten Wolken."""
-    w, s, o, n = bbox
+def find_best_scene(bbox, time_range, max_cloud, log=lambda m: print(m)):
+    """Finds the Sentinel-2 scene with the least clouds in earth-search."""
+    w, s, e, n = bbox
     body = {
         "collections": ["sentinel-2-l2a"],
         "intersects": {"type": "Polygon", "coordinates":
-                       [[[w, s], [o, s], [o, n], [w, n], [w, s]]]},
-        "datetime": zeitraum,
-        "query": {"eo:cloud_cover": {"lt": max_wolke}},
+                       [[[w, s], [e, s], [e, n], [w, n], [w, s]]]},
+        "datetime": time_range,
+        "query": {"eo:cloud_cover": {"lt": max_cloud}},
         "limit": 100,
     }
     resp = requests.post(STAC_URL, json=body, timeout=60)
     resp.raise_for_status()
     items = resp.json().get("features", [])
     if not items:
-        raise RuntimeError("Keine Sentinel-2-Szene gefunden "
-                           "(Zeitraum/Wolken anpassen).")
+        raise RuntimeError("No Sentinel-2 scene found "
+                           "(adjust time range / cloud limit).")
     best = min(items, key=lambda it: it["properties"].get("eo:cloud_cover", 100))
-    log(f"S2: {len(items)} Szenen, beste: "
+    log(f"S2: {len(items)} scenes, best: "
         f"{best['properties'].get('datetime', '')[:10]} "
-        f"({best['properties'].get('eo:cloud_cover', '?')} % Wolken)")
+        f"({best['properties'].get('eo:cloud_cover', '?')} % clouds)")
     return best
 
 
-def lese_bandfenster(href, bbox, zielform=None, nearest=False):
-    """Oeffnet ein COG remote (/vsicurl/) und liest nur das AOI-Fenster.
+def read_band_window(href, bbox, target_shape=None, nearest=False):
+    """Opens a COG remotely (/vsicurl/) and reads only the AOI window.
 
-    zielform: (hoehe, breite) – resampelt Baelde mit anderer
-    Aufloesung (Sentinel-2: 10 m vs. 20 m) auf eine gemeinsame Form.
+    target_shape: (height, width) – resamples bands with a different
+    resolution (Sentinel-2: 10 m vs. 20 m) onto a common shape.
     """
-    methode = Resampling.nearest if nearest else Resampling.bilinear
+    method = Resampling.nearest if nearest else Resampling.bilinear
     with rasterio.open(f"/vsicurl/{href}") as src:
         epsg = src.crs.to_epsg()
-        l, b_, r, u_ = transform_bounds("EPSG:4326", src.crs,
+        # Reproject the bbox from WGS84 to the tile CRS (usually UTM).
+        # transform_bounds returns (left, bottom, right, top).
+        l, b_, r, t_ = transform_bounds("EPSG:4326", src.crs,
                                        bbox[0], bbox[1], bbox[2], bbox[3])
-        fenster = from_bounds(l, b_, r, u_, transform=src.transform)
-        if zielform is None:
-            daten = src.read(1, window=fenster).astype("float32")
+        window = from_bounds(l, b_, r, t_, transform=src.transform)
+        if target_shape is None:
+            data = src.read(1, window=window).astype("float32")
         else:
-            daten = src.read(1, window=fenster, out_shape=zielform,
-                             resampling=methode).astype("float32")
-        transform = src.window_transform(fenster)
-    return daten, transform, epsg
+            data = src.read(1, window=window, out_shape=target_shape,
+                            resampling=method).astype("float32")
+        transform = src.window_transform(window)
+    return data, transform, epsg
 
 
-def hole_baender(item, bbox, log=lambda m: print(m), fortschritt=None):
-    """Laedt B02-B08 + SCL-Wolkenmaske, alles auf 10-m-Form resampelt.
+def fetch_bands(item, bbox, log=lambda m: print(m), progress=None):
+    """Loads B02-B08 + the SCL cloud mask, all resampled to 10 m shape.
 
-    fortschritt: optionaler Callback (0..1), meldet den Stand je Band.
+    progress: optional callback (0..1), reported after each band.
     """
-    baender, zielform, transform, epsg = {}, None, None, None
-    gesamt = len(BAND_ASSETS) + 1  # + SCL
-    for nr, (band, asset) in enumerate(BAND_ASSETS.items(), 1):
-        daten, transform, epsg = lese_bandfenster(
-            item["assets"][asset]["href"], bbox, zielform)
-        if zielform is None:
-            zielform = daten.shape  # Referenzform aus dem 10-m-Band
-        baender[band] = daten / 10000.0
-        if fortschritt:
-            fortschritt(0.2 + 0.6 * nr / gesamt)
-    baender["SCL"], _, _ = lese_bandfenster(
-        item["assets"]["scl"]["href"], bbox, zielform, nearest=True)
-    if fortschritt:
-        fortschritt(0.85)
-    return baender, transform, epsg
+    bands, target_shape, transform, epsg = {}, None, None, None
+    total = len(BAND_ASSETS) + 1  # + SCL
+    for count, (band, asset) in enumerate(BAND_ASSETS.items(), 1):
+        data, transform, epsg = read_band_window(
+            item["assets"][asset]["href"], bbox, target_shape)
+        if target_shape is None:
+            target_shape = data.shape  # reference shape from the 10 m band
+        bands[band] = data / 10000.0  # reflectance 0..1
+        if progress:
+            progress(0.2 + 0.6 * count / total)
+    # SCL cloud mask (nearest: never interpolate class codes!)
+    bands["SCL"], _, _ = read_band_window(
+        item["assets"]["scl"]["href"], bbox, target_shape, nearest=True)
+    if progress:
+        progress(0.85)
+    return bands, transform, epsg
 
 
-def analysiere_s2(bbox, von, bis, wolke, modus, log, texts, fortschritt=None):
-    """Sentinel-2-Analyse. Liefert (zusammenfassung, png_pfad).
+def analyse_s2(bbox, date_from, date_to, max_cloud, mode, log, texts,
+               progress=None):
+    """Sentinel-2 analysis. Returns (summary, png_path).
 
-    modus: "overview" | "algae" | "turbidity"
-    fortschritt: optionaler Callback (0..1) fuer einen Fortschrittsbalken.
+    mode: "overview" | "algae" | "turbidity"
+    progress: optional callback (0..1) for a progress bar.
     """
     log(texts["status_search"])
-    if fortschritt:
-        fortschritt(0.05)
-    item = suche_besteszene(bbox, f"{von}T00:00:00Z/{bis}T23:59:59Z",
-                            wolke, log)
-    if fortschritt:
-        fortschritt(0.2)
+    if progress:
+        progress(0.05)
+    item = find_best_scene(bbox, f"{date_from}T00:00:00Z/{date_to}T23:59:59Z",
+                           max_cloud, log)
+    if progress:
+        progress(0.2)
 
     log(texts["status_load"])
-    baender, _, _ = hole_baender(item, bbox, log, fortschritt)
+    bands, _, _ = fetch_bands(item, bbox, log, progress)
 
     log(texts["status_calc"])
-    if fortschritt:
-        fortschritt(0.9)
-    rot, gruen = baender["B04"], baender["B03"]
-    b05, b08 = baender["B05"], baender["B08"]
+    if progress:
+        progress(0.9)
+    red, green = bands["B04"], bands["B03"]
+    b05, b08 = bands["B05"], bands["B08"]
     eps = 1e-9
-    ndwi = (gruen - b08) / (gruen + b08 + eps)   # Wasser-Maske
-    ndci = (b05 - rot) / (b05 + rot + eps)       # Algen/Chlorophyll
-    ndti = (rot - gruen) / (rot + gruen + eps)    # Truebung
+    ndwi = (green - b08) / (green + b08 + eps)   # water mask
+    ndci = (b05 - red) / (b05 + red + eps)       # algae / chlorophyll
+    ndti = (red - green) / (red + green + eps)   # turbidity
 
-    gueltig = ~np.isin(baender["SCL"], list(SCL_UNGUELTIG))
-    wasser = (ndwi > 0.0) & gueltig
+    valid = ~np.isin(bands["SCL"], list(SCL_INVALID))
+    water = (ndwi > 0.0) & valid
 
-    algen = wasser & (ndci > 0.05)
-    truebung = wasser & (ndti > 0.05)
+    algae = water & (ndci > 0.05)
+    turbid = water & (ndti > 0.05)
 
-    if modus == "algae":
-        betroffen = algen
-    elif modus == "turbidity":
-        betroffen = truebung
+    if mode == "algae":
+        affected = algae
+    elif mode == "turbidity":
+        affected = turbid
     else:  # overview
-        betroffen = algen | truebung
+        affected = algae | turbid
 
-    wasser_px = wasser.sum()
-    if wasser_px == 0:
-        raise RuntimeError("Kein Wasser im Gebiet erkannt.")
+    water_px = water.sum()
+    if water_px == 0:
+        raise RuntimeError("No water detected in the region.")
 
-    quote = 100 * betroffen.sum() / wasser_px
-    if quote > 30:
-        urteil = texts["verdict_high"]
-    elif quote > 10:
-        urteil = texts["verdict_medium"]
-    elif quote > 3:
-        urteil = texts["verdict_low"]
+    share = 100 * affected.sum() / water_px
+    if share > 30:
+        verdict = texts["verdict_high"]
+    elif share > 10:
+        verdict = texts["verdict_medium"]
+    elif share > 3:
+        verdict = texts["verdict_low"]
     else:
-        urteil = texts["verdict_ok"]
+        verdict = texts["verdict_ok"]
 
-    zusammenfassung = (
-        f"{texts['water_area']}: {100 * wasser_px / (gueltig.sum() or 1):.1f} %\n"
-        f"{texts['pollution']}: {quote:.1f} %\n"
-        f"--> {urteil}"
+    summary = (
+        f"{texts['water_area']}: {100 * water_px / (valid.sum() or 1):.1f} %\n"
+        f"{texts['pollution']}: {share:.1f} %\n"
+        f"--> {verdict}"
     )
 
-    # Karte erzeugen
+    # Create the map
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    fig, axen = plt.subplots(1, 2, figsize=(14, 6))
-    tc = np.clip(np.stack([rot, gruen, baender["B02"]], axis=-1) * 3.5, 0, 1)
-    tc[~gueltig] = 1.0
-    axen[0].imshow(tc)
-    axen[0].set_title("True Color (Sentinel-2)")
-    axen[0].set_axis_off()
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    true_color = np.clip(np.stack([red, green, bands["B02"]], axis=-1) * 3.5, 0, 1)
+    true_color[~valid] = 1.0
+    axes[0].imshow(true_color)
+    axes[0].set_title("True Color (Sentinel-2)")
+    axes[0].set_axis_off()
 
-    karte = np.zeros((*ndwi.shape, 3))
-    karte[wasser] = (0.1, 0.3, 0.6)
-    karte[betroffen] = (0.9, 0.3, 0.2)
-    karte[~gueltig] = (1, 1, 1)
-    axen[1].imshow(karte)
-    axen[1].set_title(texts["pollution"])
-    axen[1].set_axis_off()
+    class_map = np.zeros((*ndwi.shape, 3))
+    class_map[water] = (0.1, 0.3, 0.6)
+    class_map[affected] = (0.9, 0.3, 0.2)
+    class_map[~valid] = (1, 1, 1)
+    axes[1].imshow(class_map)
+    axes[1].set_title(texts["pollution"])
+    axes[1].set_axis_off()
     plt.tight_layout()
 
-    png_pfad = "karte_s2.png"
-    plt.savefig(png_pfad, dpi=150, bbox_inches="tight")
+    png_path = "map_s2.png"
+    plt.savefig(png_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
-    return zusammenfassung, png_pfad
+    return summary, png_path
 
 
 if __name__ == "__main__":
-    # Standalone-Test ohne GUI
+    # Standalone test without a GUI
     TEXTS = {
-        "status_search": "Suche ...", "status_load": "Lade ...",
-        "status_calc": "Berechne ...", "water_area": "Wasser",
-        "pollution": "Indikatoren", "verdict_high": "stark",
-        "verdict_medium": "mittel", "verdict_low": "leicht",
+        "status_search": "Searching ...", "status_load": "Loading ...",
+        "status_calc": "Computing ...", "water_area": "Water",
+        "pollution": "Indicators", "verdict_high": "high",
+        "verdict_medium": "medium", "verdict_low": "low",
         "verdict_ok": "ok",
     }
-    print(analysiere_s2(REGIONEN["ostsee"], "2026-06-01", "2026-09-30",
-                        20, "overview", print, TEXTS))
+    print(analyse_s2(REGIONS["baltic"], "2026-06-01", "2026-09-30",
+                     20, "overview", print, TEXTS))

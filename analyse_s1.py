@@ -1,21 +1,27 @@
 """
-analyse_s1.py – Oelfilm-/dunkle-Flecken-Detektion mit Sentinel-1 Radar.
+analyse_s1.py – Oil film / dark spot detection with Sentinel-1 radar.
 
-Wird von meer_gui.py importiert, kann auch standalone genutzt werden.
+Imported by meer_gui.py, but can also be used standalone.
 
-Hintergrund: Oelfilme daempfen die Kruemmungswellen der Meeresoberflaeche
-und erscheinen im Radar (VV) als dunkle, glatte Flecken. Die token-freie
-RTC-Kollektion auf AWS deckt nur LAND ab, deshalb laeuft dieser Modus
-ueber die CDSE Process API (Kollektion sentinel-1-grd). Die Anmeldung
-erfolgt per OAuth2-Passwort-Flow: hole_token() nimmt CDSE-Benutzername
-und Passwort (inkl. optionalem 2FA-Code), cacht den Access-Token lokal
-(ablaufbasiert, NIE die Passwoerter) und wirft LoginNoetig, wenn sich
-der User anmelden muss (das GUI zeigt daraufhin einen Anmeldedialog).
+Background: oil films damp the capillary waves of the sea surface and
+appear in radar (VV) as dark, smooth patches. The token-free RTC
+collection on AWS covers LAND only, therefore this mode uses the CDSE
+Process API (collection sentinel-1-grd).
 
-Wichtig: Das Verfahren liefert VERDACHTSFLAECHEN, keine Beweise – auch
-windarme Zonen, Biofilme oder Suesswassereintraege erzeugen dunkle Flecken.
+Login (OAuth2 client credentials, the documented CDSE way):
+  1. Cached access token (file, token + expiry only – NEVER secrets)
+  2. CDSE_CLIENT_ID / CDSE_CLIENT_SECRET from the environment or .env
+  3. Credentials passed in directly (the GUI shows an input dialog when
+     nothing is configured or the token has expired)
 
-Installation:
+Create the credentials once for free: dataspace.copernicus.eu account
+-> dashboard -> "OAuth Clients". The token is cached locally until it
+expires; a 401 from the API invalidates the cache automatically.
+
+Important: this method yields SUSPECT AREAS, not proof – wind-poor
+zones, biofilms or freshwater inflows also create dark spots.
+
+Install:
   pip install requests rasterio matplotlib numpy
 """
 
@@ -30,114 +36,169 @@ import rasterio
 TOKEN_URL = ("https://identity.dataspace.copernicus.eu/auth/realms/CDSE/"
              "protocol/openid-connect/token")
 PROCESS_URL = "https://sh.dataspace.copernicus.eu/api/v1/process"
-KATALOG_URL = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products"
-WIND_MIN_MS = 3.0  # darunter ist die See glatt -> dunkle Flecken unzuverlaessig
+CATALOG_URL = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products"
+WIND_MIN_MS = 3.0  # below this the sea is calm -> dark spots unreliable
 
-# Cache fuer den Access-Token (NUR Token + Ablaufzeit – keine Passwoerter!)
-TOKEN_CACHE_DATEI = ".meer_token_cache.json"
-
-
-class LoginNoetig(Exception):
-    """Wird geworfen, wenn kein gueltiger Token vorliegt und sich
-    der User (neu) anmelden muss – das GUI zeigt daraufhin den Dialog."""
+# Cache for the access token (token + expiry ONLY – never secrets!)
+TOKEN_CACHE_FILE = ".cdse_token_cache.json"
 
 
-def hole_token(login_daten=None):
-    """Access-Token holen: 1. aus dem Cache, 2. per Passwort-Flow.
+class LoginRequired(Exception):
+    """No valid token and no credentials available – the GUI shows an
+    input dialog so the user can enter Client-ID and Client-Secret."""
 
-    login_daten: {"benutzer": ..., "passwort": ..., "totp": ... oder None}
-    Ohne login_daten und ohne gueltigen Cache wird LoginNoetig geworfen.
-    """
-    # 1. Gueltigen Token aus dem Cache lesen
-    if os.path.exists(TOKEN_CACHE_DATEI):
-        try:
-            with open(TOKEN_CACHE_DATEI, encoding="utf-8") as f:
-                cache = json.load(f)
-            if cache.get("ablauf", 0) > time.time() + 60:
-                return cache["token"]
-        except Exception:
-            pass  # defekter Cache -> neu anmelden
 
-    # 2. Passwort-Flow (client_id=cdse-public, offizieller CDSE-Weg)
-    if not login_daten:
-        raise LoginNoetig("Kein gueltiger Token – Anmeldung noetig.")
-    daten = {
-        "grant_type": "password",
-        "client_id": "cdse-public",
-        "username": login_daten["benutzer"],
-        "password": login_daten["passwort"],
-    }
-    if login_daten.get("totp"):
-        daten["totp"] = login_daten["totp"]
-    resp = requests.post(TOKEN_URL, data=daten, timeout=30)
+# ----------------------------------------------------------------------------
+# Token handling (cache -> environment -> given credentials)
+# ----------------------------------------------------------------------------
+
+def load_cached_token():
+    """Returns a still-valid cached token, or None."""
+    try:
+        with open(TOKEN_CACHE_FILE, encoding="utf-8") as f:
+            cache = json.load(f)
+        if cache.get("expiry", 0) > time.time() + 60:
+            return cache["token"]
+    except Exception:
+        pass  # missing/corrupt cache -> fetch a new token
+    return None
+
+
+def save_cached_token(token, expires_in):
+    expiry = time.time() + expires_in - 120  # small safety margin
+    with open(TOKEN_CACHE_FILE, "w", encoding="utf-8") as f:
+        json.dump({"token": token, "expiry": expiry}, f)
+
+
+def invalidate_cached_token():
+    """Called on 401: the cached token is no longer usable."""
+    try:
+        os.remove(TOKEN_CACHE_FILE)
+    except OSError:
+        pass
+
+
+def request_client_credentials_token(client_id, client_secret):
+    """Client-credentials grant (the documented CDSE way for OAuth clients).
+    Returns and caches the access token."""
+    resp = requests.post(TOKEN_URL, data={
+        "grant_type": "client_credentials",
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }, timeout=30)
     if resp.status_code != 200:
-        raise RuntimeError("Anmeldung bei CDSE fehlgeschlagen "
-                           f"(HTTP {resp.status_code}) – Benutzername, "
-                           "Passwort und 2FA-Code pruefen.")
-    antwort = resp.json()
-    token = antwort["access_token"]
-    ablauf = time.time() + antwort.get("expires_in", 3600) - 120
-    with open(TOKEN_CACHE_DATEI, "w", encoding="utf-8") as f:
-        json.dump({"token": token, "ablauf": ablauf}, f)
-    return token
+        raise RuntimeError(f"Login at CDSE failed (HTTP {resp.status_code}) "
+                           "– check Client-ID and Client-Secret.")
+    answer = resp.json()
+    save_cached_token(answer["access_token"], answer.get("expires_in", 3600))
+    return answer["access_token"]
 
 
-def neueste_s1_szene(bbox, von, bis):
-    """Findet die neueste Sentinel-1-GRD-Szene im Gebiet/Zeitraum
-    per CDSE-OData-Katalog (ohne Token). Liefert 'JJJJ-MM-TTTHH:MM'."""
-    w, s, o, n = bbox
-    polygon = f"POLYGON(({w} {s},{o} {s},{o} {n},{w} {n},{w} {s}))"
-    filter_ausdruck = (
+def get_access_token(credentials=None):
+    """Returns a valid access token.
+
+    Order: 1. cache, 2. environment / .env (CDSE_CLIENT_ID,
+    CDSE_CLIENT_SECRET), 3. the 'credentials' dict given by the GUI.
+    Raises LoginRequired if none are available.
+    """
+    token = load_cached_token()
+    if token:
+        return token
+
+    client_id = os.getenv("CDSE_CLIENT_ID")
+    client_secret = os.getenv("CDSE_CLIENT_SECRET")
+    if client_id and client_secret:
+        return request_client_credentials_token(client_id, client_secret)
+
+    if credentials and credentials.get("client_id") and credentials.get("client_secret"):
+        return request_client_credentials_token(credentials["client_id"],
+                                                credentials["client_secret"])
+
+    raise LoginRequired("No valid token and no credentials configured.")
+
+
+def save_credentials_to_env(client_id, client_secret, path=".env"):
+    """Appends/updates the credentials in a local .env file.
+
+    Only ever called when the user ticks 'save in .env' in the GUI dialog.
+    Remind users to keep .env out of version control (.gitignore).
+    """
+    lines = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            lines = [line for line in f.readlines()
+                     if not line.startswith(("CDSE_CLIENT_ID",
+                                             "CDSE_CLIENT_SECRET"))]
+    lines.append(f"CDSE_CLIENT_ID={client_id}\n")
+    lines.append(f"CDSE_CLIENT_SECRET={client_secret}\n")
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+
+
+# ----------------------------------------------------------------------------
+# Scene search (catalog, token-free) and wind data
+# ----------------------------------------------------------------------------
+
+def latest_s1_scene(bbox, date_from, date_to):
+    """Finds the newest Sentinel-1-GRD scene in region/time range via the
+    CDSE OData catalog (no token). Returns 'YYYY-MM-DDTHH:MM'."""
+    w, s, e, n = bbox
+    polygon = f"POLYGON(({w} {s},{e} {s},{e} {n},{w} {n},{w} {s}))"
+    filter_expr = (
         "Collection/Name eq 'SENTINEL-1' "
         f"and OData.CSC.Intersects(area=geography'SRID=4326;{polygon}') "
-        f"and ContentDate/Start ge {von}T00:00:00.000Z "
-        f"and ContentDate/Start le {bis}T23:59:59.000Z "
+        f"and ContentDate/Start ge {date_from}T00:00:00.000Z "
+        f"and ContentDate/Start le {date_to}T23:59:59.000Z "
         "and Attributes/OData.CSC.StringAttribute/any("
         "att:att/Name eq 'productType' and "
         "att/OData.CSC.StringAttribute/Value eq 'GRD')"
     )
-    resp = requests.get(KATALOG_URL, params={
-        "$filter": filter_ausdruck,
+    resp = requests.get(CATALOG_URL, params={
+        "$filter": filter_expr,
         "$orderby": "ContentDate/Start desc",
         "$top": 1,
     }, timeout=30)
     resp.raise_for_status()
-    produkte = resp.json().get("value", [])
-    if not produkte:
-        raise RuntimeError("Keine Sentinel-1-Szene im Zeitraum/Gebiet gefunden.")
-    return produkte[0]["ContentDate"]["Start"][:16]
+    products = resp.json().get("value", [])
+    if not products:
+        raise RuntimeError("No Sentinel-1 scene found in the time range/region.")
+    return products[0]["ContentDate"]["Start"][:16]
 
 
-def wind_geschwindigkeit(aufnahme_zeit, lat, lon):
-    """Windgeschwindigkeit (m/s) zur Aufnahmezeit via Open-Meteo (frei, ohne Key).
+def wind_speed(acquisition_time, lat, lon):
+    """Wind speed (m/s) at acquisition time via Open-Meteo (free, no key).
 
-    Liefert (wert_oder_None, tag). None heisst: keine Daten verfuegbar
-    (z. B. Aufnahme weniger als ~5 Tage zurueck – ERA5-Archiv hat Verzoegerung).
+    Returns (value_or_None, day). None means: no data available yet
+    (e.g. acquisition less than ~5 days ago – ERA5 archive lags behind).
     """
-    tag = aufnahme_zeit[:10]
-    stunde = int(aufnahme_zeit[11:13])
+    day = acquisition_time[:10]
+    hour = int(acquisition_time[11:13])
     try:
         resp = requests.get(
             "https://archive-api.open-meteo.com/v1/archive",
             params={"latitude": lat, "longitude": lon,
-                    "start_date": tag, "end_date": tag,
+                    "start_date": day, "end_date": day,
                     "hourly": "wind_speed_10m"},
             timeout=30)
-        stunden = resp.json().get("hourly", {}).get("wind_speed_10m", [])
-        if stunde < len(stunden) and stunden[stunde] is not None:
-            return float(stunden[stunde]), tag
+        hourly = resp.json().get("hourly", {}).get("wind_speed_10m", [])
+        if hour < len(hourly) and hourly[hour] is not None:
+            return float(hourly[hour]), day
     except Exception:
         pass
-    return None, tag
+    return None, day
 
 
-def hole_s1_vv_cdse(bbox, von, bis):
-    """Holt Sentinel-1 VV-Radar (dB, orthorektifiziert) via CDSE Process API.
+# ----------------------------------------------------------------------------
+# Radar data and oil detection
+# ----------------------------------------------------------------------------
 
-    Meldet sich bei Bedarf selbst an (Passwort-Flow via hole_token);
-    ohne Anmeldedaten wirft hole_token LoginNoetig.
+def fetch_s1_vv(bbox, date_from, date_to):
+    """Fetches Sentinel-1 VV radar (dB, orthorectified) via the Process API.
+
+    Gets a token automatically (cache -> .env -> GUI credentials);
+    raises LoginRequired if nothing is configured or the token expired.
     """
-    token = hole_token()
+    token = get_access_token()
 
     evalscript = """
     //VERSION=3
@@ -149,137 +210,142 @@ def hole_s1_vv_cdse(bbox, von, bis):
       return [s.VV, s.dataMask];
     }
     """
-    breite = 1024
-    hoehe = round(breite * (bbox[3] - bbox[1]) / (bbox[2] - bbox[0]))
+    width = 1024
+    height = round(width * (bbox[3] - bbox[1]) / (bbox[2] - bbox[0]))
     body = {
         "input": {
             "bounds": {"bbox": list(bbox), "properties": {
                 "crs": "http://www.opengis.net/def/crs/EPSG/0/4326"}},
             "data": [{
                 "dataFilter": {"timeRange": {
-                    "from": f"{von}T00:00:00Z", "to": f"{bis}T23:59:59Z"}},
+                    "from": f"{date_from}T00:00:00Z",
+                    "to": f"{date_to}T23:59:59Z"}},
                 "processing": {"orthorectify": "true"},
                 "type": "sentinel-1-grd",
             }],
         },
-        "output": {"width": breite, "height": hoehe, "responses": [
+        "output": {"width": width, "height": height, "responses": [
             {"identifier": "default", "format": {"type": "image/tiff"}}]},
         "evalscript": evalscript,
     }
     resp = requests.post(
         PROCESS_URL, json=body,
         headers={"Authorization": f"Bearer {token}"}, timeout=120)
+    if resp.status_code == 401:
+        # Token no longer accepted -> drop the cache, ask for a login
+        invalidate_cached_token()
+        raise LoginRequired("Token expired – credentials required.")
     if resp.status_code != 200:
-        raise RuntimeError(f"CDSE Process API Fehler {resp.status_code}: "
+        raise RuntimeError(f"CDSE Process API error {resp.status_code}: "
                            f"{resp.text[:300]}")
 
     with rasterio.MemoryFile(resp.content) as mem:
         with mem.open() as src:
-            baender = src.read()
-    return baender[0], baender[1] == 1  # VV (dB), Gueltigkeitsmaske
+            bands = src.read()
+    return bands[0], bands[1] == 1  # VV (dB), validity mask
 
 
-def oel_analyse(bbox, von, bis, log, texts, fortschritt=None):
-    """Dunkle-Flecken-Detektion auf Sentinel-1 VV.
+def oil_analyse(bbox, date_from, date_to, log, texts, progress=None):
+    """Dark-spot detection on Sentinel-1 VV.
 
-    1. Schwellwert auf die dunkelsten 5 % der Pixel
-    2. Rauschfilter: Pixel nur behalten, wenn mindestens 5 der 8
-       Nachbarn ebenfalls Kandidaten sind (glatte Flecken statt
-       vereinzelter Speckle-Stoerpixel)
+    1. Threshold on the darkest 5 % of pixels
+    2. Noise filter: keep a pixel only if at least 5 of its 8
+       neighbours are candidates too (smooth patches instead of
+       isolated speckle pixels)
     """
     log(texts["status_search"])
-    if fortschritt:
-        fortschritt(0.1)
-    aufnahme = neueste_s1_szene(bbox, von, bis)
+    if progress:
+        progress(0.1)
+    acquisition = latest_s1_scene(bbox, date_from, date_to)
     lat = (bbox[1] + bbox[3]) / 2
     lon = (bbox[0] + bbox[2]) / 2
-    wind, tag = wind_geschwindigkeit(aufnahme, lat, lon)
-    log(f"S1-Aufnahme: {aufnahme}, "
-        f"Wind: {f'{wind:.1f} m/s' if wind is not None else 'unbekannt'}")
+    wind, day = wind_speed(acquisition, lat, lon)
+    log(f"S1 acquisition: {acquisition}, "
+        f"wind: {f'{wind:.1f} m/s' if wind is not None else 'unknown'}")
 
     log(texts["status_load"])
-    if fortschritt:
-        fortschritt(0.3)
-    vv, gueltig = hole_s1_vv_cdse(bbox, von, bis)
+    if progress:
+        progress(0.3)
+    vv, valid = fetch_s1_vv(bbox, date_from, date_to)
 
     log(texts["status_calc"])
-    if fortschritt:
-        fortschritt(0.85)
-    schwelle = np.percentile(vv[gueltig], 5)
-    kandidaten = (vv < schwelle) & gueltig
+    if progress:
+        progress(0.85)
+    threshold = np.percentile(vv[valid], 5)
+    candidates = (vv < threshold) & valid
 
-    nachbarn = np.zeros(vv.shape, dtype=np.uint8)
+    neighbours = np.zeros(vv.shape, dtype=np.uint8)
     for dy in (-1, 0, 1):
         for dx in (-1, 0, 1):
             if dy or dx:
-                verschoben = np.roll(np.roll(kandidaten, dy, axis=0), dx, axis=1)
-                nachbarn += verschoben.astype(np.uint8)
-    flecken = kandidaten & (nachbarn >= 5)
+                shifted = np.roll(np.roll(candidates, dy, axis=0), dx, axis=1)
+                neighbours += shifted.astype(np.uint8)
+    patches = candidates & (neighbours >= 5)
 
-    quote = 100 * flecken.sum() / (gueltig.sum() or 1)
+    share = 100 * patches.sum() / (valid.sum() or 1)
 
-    # Wind-Korrektur: Bei zu wenig Wind ist die See von selbst glatt und
-    # erzeugt die gleiche dunkle Signatur wie Oel -> Ergebnis unzuverlaessig
+    # Wind correction: with too little wind the sea is calm on its own and
+    # creates the same dark signature as oil -> result unreliable
     if wind is None:
-        urteil = f"{texts['verdict_ok']} ({texts['wind_unknown']})"
+        verdict = f"{texts['verdict_ok']} ({texts['wind_unknown']})"
     elif wind < WIND_MIN_MS:
-        urteil = texts["wind_calm"]
+        verdict = texts["wind_calm"]
     else:
-        urteil = (texts["verdict_high"] if quote > 1 else texts["verdict_ok"])
+        verdict = (texts["verdict_high"] if share > 1 else texts["verdict_ok"])
 
-    wind_zeile = (f"{texts['wind']}: {wind:.1f} m/s"
-                  if wind is not None else f"{texts['wind']}: -")
-    zusammenfassung = (
-        f"{texts['oil_summary']}: {quote:.1f} %\n"
-        f"VV-Schwelle: {schwelle:.1f} (relativ, dunkelste 5 %)\n"
-        f"Aufnahme: {aufnahme}, {wind_zeile}\n"
-        f"--> {urteil}"
+    wind_line = (f"{texts['wind']}: {wind:.1f} m/s"
+                 if wind is not None else f"{texts['wind']}: -")
+    summary = (
+        f"{texts['oil_summary']}: {share:.1f} %\n"
+        f"VV threshold: {threshold:.1f} (relative, darkest 5 %)\n"
+        f"Acquisition: {acquisition}, {wind_line}\n"
+        f"--> {verdict}"
     )
 
-    # Karte: Radar grau + Verdachtsflaechen rot
+    # Map: radar in greyscale + suspect areas in red
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    fig, axen = plt.subplots(1, 2, figsize=(14, 6))
-    lo, hi = np.percentile(vv[gueltig], [2, 98])
-    grau = np.clip((vv - lo) / (hi - lo + 1e-9), 0, 1)
-    axen[0].imshow(grau, cmap="gray")
-    axen[0].set_title("Sentinel-1 VV (Radar)")
-    axen[0].set_axis_off()
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    lo, hi = np.percentile(vv[valid], [2, 98])
+    grey = np.clip((vv - lo) / (hi - lo + 1e-9), 0, 1)
+    axes[0].imshow(grey, cmap="gray")
+    axes[0].set_title("Sentinel-1 VV (radar)")
+    axes[0].set_axis_off()
 
-    overlay = np.dstack([grau, grau, grau])
-    overlay[flecken] = (0.9, 0.2, 0.2)
-    axen[1].imshow(overlay)
-    axen[1].set_title(texts["oil_summary"])
-    axen[1].set_axis_off()
+    overlay = np.dstack([grey, grey, grey])
+    overlay[patches] = (0.9, 0.2, 0.2)
+    axes[1].imshow(overlay)
+    axes[1].set_title(texts["oil_summary"])
+    axes[1].set_axis_off()
     plt.tight_layout()
 
-    png_pfad = "karte_oel.png"
-    plt.savefig(png_pfad, dpi=150, bbox_inches="tight")
+    png_path = "map_oil.png"
+    plt.savefig(png_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
-    return zusammenfassung, png_pfad
+    return summary, png_path
 
 
 if __name__ == "__main__":
-    # Standalone-Test ohne GUI: fragt interaktiv nach der CDSE-Anmeldung
+    # Standalone test without a GUI: asks for the CDSE credentials
     import getpass
-    from analyse_s2 import REGIONEN
+    from analyse_s2 import REGIONS
     TEXTS = {
-        "status_load": "Lade Radar ...", "status_calc": "Berechne ...",
-        "status_search": "Suche ...",
-        "oil_summary": "Verdachtsflaechen", "verdict_high": "Auffaellig",
-        "verdict_ok": "Unauffaellig",
+        "status_load": "Loading radar ...", "status_calc": "Computing ...",
+        "status_search": "Searching ...",
+        "oil_summary": "Suspect areas", "verdict_high": "Notable",
+        "verdict_ok": "Unremarkable",
         "wind": "Wind",
-        "wind_calm": "Zu wenig Wind – dunkle Flecken wahrscheinlich kein Oel",
-        "wind_unknown": "Wind unbekannt",
+        "wind_calm": "Too little wind – dark spots probably not oil",
+        "wind_unknown": "Wind unknown",
     }
     try:
-        print(oel_analyse(REGIONEN["ostsee"], "2026-08-01", "2026-09-30",
+        print(oil_analyse(REGIONS["baltic"], "2026-08-01", "2026-09-30",
                           print, TEXTS))
-    except LoginNoetig:
-        login = {"benutzer": input("CDSE-Benutzername/E-Mail: "),
-                 "passwort": getpass.getpass("CDSE-Passwort: ")}
-        hole_token(login)
-        print(oel_analyse(REGIONEN["ostsee"], "2026-08-01", "2026-09-30",
+    except LoginRequired:
+        client_id = input("CDSE Client-ID: ")
+        client_secret = getpass.getpass("CDSE Client-Secret: ")
+        get_access_token({"client_id": client_id, "client_secret": client_secret})
+        print(oil_analyse(REGIONS["baltic"], "2026-08-01", "2026-09-30",
                           print, TEXTS))

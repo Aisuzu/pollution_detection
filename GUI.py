@@ -1,19 +1,27 @@
 """
-meer_gui.py – GUI fuer den Meer-Verschmutzungs-Detektor.
+meer_gui.py – GUI for the marine pollution detector.
 
-Modernes Design dank CustomTkinter: dunkles Theme, runde Ecken,
-blaue Akzente – ohne eigenen Canvas-Baukasten.
+Modern design thanks to CustomTkinter: dark theme, rounded corners,
+blue accents – without a hand-rolled canvas toolkit.
 
-Struktur des Projekts:
-  meer_gui.py     – dieses GUI (importiert die beiden Analyse-Module)
-  analyse_s2.py   – Sentinel-2 Analysen (token-frei)
-  analyse_s1.py   – Oelfilm-Detektion (CDSE, benoetigt Credentials)
+Project structure:
+  meer_gui.py           – this GUI (imports the analysis modules)
+  analyse_s2.py         – Sentinel-2 analyses (token-free)
+  analyse_s1.py         – oil film detection (CDSE, browser/device login)
+  analyse_timeseries.py – time series & trends (token-free)
 
-Sprache (DE/EN) und alle UI-Texte liegen in ui_texts.json, die beim
-ersten Start automatisch erzeugt wird. Neue Sprachen: einfach einen
-neuen Schluessel (z.B. "fr") ergaenzen.
+Login for the oil mode (Sentinel-1): uses CDSE OAuth client credentials
+(CDSE_CLIENT_ID / CDSE_CLIENT_SECRET), loaded from the environment or
+a .env file. If nothing is configured (or the token expired), the GUI
+shows an input dialog; the user can save the credentials to .env there
+so they are only entered once. The access token itself is cached
+locally (token + expiry only, never secrets).
 
-Installation:
+Language (DE/EN) and all UI texts live in ui_texts.json, created
+automatically on first start. New languages: just add a new key
+(e.g. "fr").
+
+Install:
   pip install customtkinter requests rasterio matplotlib numpy
 Start:
   python meer_gui.py
@@ -27,15 +35,16 @@ import tkinter as tk
 
 import customtkinter as ctk
 
-from analyse_s2 import REGIONEN, analysiere_s2
-from analyse_s1 import oel_analyse, hole_token, LoginNoetig
-from analyse_time import analysiere_zeitreihe
+from analyse_s2 import REGIONS, analyse_s2
+from analyse_s1 import (oil_analyse, get_access_token,
+                        save_credentials_to_env, LoginRequired)
+from analyse_timeseries import analyse_timeseries
 
 # ----------------------------------------------------------------------------
-# Sprachdatei (i18n)
+# Language file (i18n)
 # ----------------------------------------------------------------------------
 
-TEXT_DATEI = "ui_texts.json"
+TEXT_FILE = "ui_texts.json"
 
 DEFAULT_TEXTS = {
     "de": {
@@ -53,8 +62,8 @@ DEFAULT_TEXTS = {
         "trend_falling": "Trend: fallend",
         "trend_stable": "Trend: stabil",
         "oil_summary": "Verdachtsflaechen (dunkle Flecken) im Radarbild",
-        "region_ostsee": "Ostsee / Eckernfoerde",
-        "region_nordsee": "Nordsee / Jadebusen",
+        "region_baltic": "Ostsee / Eckernfoerde",
+        "region_north_sea": "Nordsee / Jadebusen",
         "region_custom": "Eigene BBox",
         "bbox_hint": "W, S, O, N (komma-getrennt)",
         "date_from": "Von (JJJJ-MM-TT)",
@@ -76,13 +85,13 @@ DEFAULT_TEXTS = {
         "wind": "Wind",
         "wind_calm": "Zu wenig Wind (< 3 m/s): See glatt – dunkle Flecken sind wahrscheinlich KEIN Oel",
         "wind_unknown": "Wind unbekannt – Ergebnis mit Vorsicht",
-        "login_title": "CDSE-Anmeldung",
-        "login_info": "Die Oel-Detektion benoetigt einen kostenlosen Copernicus-Account (dataspace.copernicus.eu). Die Anmeldung gilt fuer die gesamte Sitzung, Passwoerter werden nicht gespeichert.",
-        "login_user": "Benutzername / E-Mail",
-        "login_pass": "Passwort",
-        "login_totp": "2FA-Code (falls aktiviert)",
-        "login_ok": "Anmelden",
-        "login_failed": "Anmeldung fehlgeschlagen – Eingaben pruefen.",
+        "login_title": "CDSE-Zugang",
+        "login_info": "Die Oel-Detektion benoetigt einen kostenlosen CDSE-OAuth-Client (Account auf dataspace.copernicus.eu, im Dashboard unter 'OAuth Clients' anlegen). Die Daten bleiben auf diesem Computer.",
+        "login_client_id": "Client-ID",
+        "login_client_secret": "Client-Secret",
+        "login_save_env": "In .env speichern (naechstes Mal nicht mehr noetig)",
+        "login_ok": "Speichern und fortfahren",
+        "login_failed": "Anmeldung fehlgeschlagen – Client-ID und Secret pruefen.",
         "hint": "Hinweis",
         "hint_running": "Analyse laeuft bereits."
     },
@@ -101,8 +110,8 @@ DEFAULT_TEXTS = {
         "trend_falling": "Trend: decreasing",
         "trend_stable": "Trend: stable",
         "oil_summary": "Suspect areas (dark spots) in radar image",
-        "region_ostsee": "Baltic Sea / Eckernfoerde",
-        "region_nordsee": "North Sea / Jadebusen",
+        "region_baltic": "Baltic Sea / Eckernfoerde",
+        "region_north_sea": "North Sea / Jadebusen",
         "region_custom": "Custom BBox",
         "bbox_hint": "W, S, E, N (comma separated)",
         "date_from": "From (YYYY-MM-DD)",
@@ -124,392 +133,431 @@ DEFAULT_TEXTS = {
         "wind": "Wind",
         "wind_calm": "Too little wind (< 3 m/s): calm sea – dark spots are probably NOT oil",
         "wind_unknown": "Wind unknown – interpret with care",
-        "login_title": "CDSE Login",
-        "login_info": "Oil detection requires a free Copernicus account (dataspace.copernicus.eu). The login lasts for the session; passwords are never stored.",
-        "login_user": "Username / e-mail",
-        "login_pass": "Password",
-        "login_totp": "2FA code (if enabled)",
-        "login_ok": "Log in",
-        "login_failed": "Login failed – check your input.",
+        "login_title": "CDSE Access",
+        "login_info": "Oil detection requires a free CDSE OAuth client (account on dataspace.copernicus.eu, create it in the dashboard under 'OAuth Clients'). The data stays on this computer.",
+        "login_client_id": "Client ID",
+        "login_client_secret": "Client secret",
+        "login_save_env": "Save in .env (not needed next time)",
+        "login_ok": "Save and continue",
+        "login_failed": "Login failed – check the client ID and secret.",
         "hint": "Hint",
         "hint_running": "Analysis already running."
     }
 }
 
 
-def lade_texte():
-    """Laedt ui_texts.json (erzeugt sie beim ersten Start aus DEFAULT_TEXTS)."""
-    if not os.path.exists(TEXT_DATEI):
-        with open(TEXT_DATEI, "w", encoding="utf-8") as f:
+def load_texts():
+    """Loads ui_texts.json (created from DEFAULT_TEXTS on first start)."""
+    if not os.path.exists(TEXT_FILE):
+        with open(TEXT_FILE, "w", encoding="utf-8") as f:
             json.dump(DEFAULT_TEXTS, f, ensure_ascii=False, indent=2)
         return DEFAULT_TEXTS
-    with open(TEXT_DATEI, encoding="utf-8") as f:
-        texte = json.load(f)
-    for sprache, eintraege in DEFAULT_TEXTS.items():
-        texte.setdefault(sprache, eintraege)
-    return texte
+    with open(TEXT_FILE, encoding="utf-8") as f:
+        texts = json.load(f)
+    for language, entries in DEFAULT_TEXTS.items():
+        texts.setdefault(language, entries)
+    return texts
+
+
+# ----------------------------------------------------------------------------
+# Colour palette (maritime blue)
+# ----------------------------------------------------------------------------
+
+COLOURS = {
+    "window":   "#0a1f38",
+    "card":     "#123154",
+    "accent":   "#2f9bff",
+    "accent_light": "#5fb2ff",
+    "text":     "#e8f2fc",
+    "text_weak": "#8fb3d4",
+    "success":  "#3fd68d",
+    "error":    "#ff6b6b",
+}
 
 
 # ----------------------------------------------------------------------------
 # GUI
 # ----------------------------------------------------------------------------
 
-# Farbwelt (Maritim-Blau), CTk-eigene Themes bleiben darunter aktiv
-FARBEN = {
-    "fenster":  "#0a1f38",
-    "karte":    "#123154",
-    "akzent":   "#2f9bff",
-    "akzent_hell": "#5fb2ff",
-    "text":     "#e8f2fc",
-    "text_schwach": "#8fb3d4",
-    "erfolg":   "#3fd68d",
-    "fehler":   "#ff6b6b",
-}
-
-
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.texte = lade_texte()
-        self.sprache = ctk.StringVar(value="de")
-        self.sprache.trace_add("write", lambda *_: self.texte_setzen())
-        self.laeuft = False
+        self.texts = load_texts()
+        self.language = ctk.StringVar(value="de")
+        self.language.trace_add("write", lambda *_: self.apply_texts())
+        self.busy = False
 
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
-        self.title(self.texte["de"]["title"])
-        self.configure(fg_color=FARBEN["fenster"])
-        self.geometry("900x820")
-        self.fenster()
+        # Optional: load CDSE credentials from a .env file next to this
+        # script (needs python-dotenv; if it is missing, the login dialog
+        # is shown instead when the oil mode runs).
+        try:
+            from pathlib import Path
+            from dotenv import load_dotenv
+            load_dotenv(Path(__file__).parent / ".env")
+        except ImportError:
+            pass
 
-    # ---------- Oberflaeche ----------
+        self.title(self.texts["de"]["title"])
+        self.configure(fg_color=COLOURS["window"])
+        self.geometry("940x840")
+        self.build_layout()
 
-    def fenster(self):
-        # Kopfzeile: Titel + Sprache
-        kopf = ctk.CTkFrame(self, fg_color="transparent")
-        kopf.pack(fill="x", padx=18, pady=(16, 4))
-        self.titel_label = ctk.CTkLabel(
-            kopf, text="", font=ctk.CTkFont(size=20, weight="bold"),
-            text_color=FARBEN["text"])
-        self.titel_label.pack(side="left")
-        self.lbl_sprache = ctk.CTkLabel(kopf, text="",
-                                        text_color=FARBEN["text_schwach"])
-        self.lbl_sprache.pack(side="left", padx=(20, 6))
-        self.cb_sprache = ctk.CTkComboBox(
-            kopf, variable=self.sprache, state="readonly", width=80,
-            values=sorted(self.texte.keys()),
-            fg_color=FARBEN["fenster"], button_color=FARBEN["akzent"],
-            text_color=FARBEN["text"], border_color="#1f4a7a")
-        self.cb_sprache.pack(side="left")
+    # ---------- Layout ----------
 
-        # --- Karte 1: Analyse (Radiobuttons, getrennt nach Satellit) ---
-        algo_rahmen = ctk.CTkFrame(self, fg_color=FARBEN["karte"],
+    def build_layout(self):
+        self.radios = []  # (widget, text key) for language switching
+
+        # Header: title + language
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.pack(fill="x", padx=18, pady=(16, 4))
+        self.title_label = ctk.CTkLabel(
+            header, text="", font=ctk.CTkFont(size=20, weight="bold"),
+            text_color=COLOURS["text"])
+        self.title_label.pack(side="left")
+        self.lbl_language = ctk.CTkLabel(header, text="",
+                                         text_color=COLOURS["text_weak"])
+        self.lbl_language.pack(side="left", padx=(20, 6))
+        self.cb_language = ctk.CTkComboBox(
+            header, variable=self.language, state="readonly", width=80,
+            values=sorted(self.texts.keys()),
+            fg_color=COLOURS["window"], button_color=COLOURS["accent"],
+            text_color=COLOURS["text"], border_color="#1f4a7a")
+        self.cb_language.pack(side="left")
+
+        # --- Card 1: Analysis (radio buttons, grouped by satellite) ---
+        algo_frame = ctk.CTkFrame(self, fg_color=COLOURS["card"],
                                   corner_radius=16, border_width=1,
                                   border_color="#1f4a7a")
-        self.titel_algo = ctk.CTkLabel(
-            algo_rahmen, text="", font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=FARBEN["text"])
-        self.titel_algo.pack(anchor="w", padx=18, pady=(12, 2))
-        algo_inhalt = ctk.CTkFrame(algo_rahmen, fg_color="transparent")
-        algo_inhalt.pack(fill="x", padx=14, pady=(2, 12))
+        self.title_algo = ctk.CTkLabel(
+            algo_frame, text="", font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=COLOURS["text"])
+        self.title_algo.pack(anchor="w", padx=18, pady=(12, 2))
+        algo_content = ctk.CTkFrame(algo_frame, fg_color="transparent")
+        algo_content.pack(fill="x", padx=14, pady=(2, 12))
 
-        self.modus = ctk.StringVar(value="overview")
-        self.radios = []  # (Widget, Textschluessel) fuer den Sprachwechsel
+        self.mode = ctk.StringVar(value="overview")
 
-        def radio_gruppe(parent, kopf):
-            gruppe = ctk.CTkFrame(parent, fg_color=FARBEN["fenster"],
-                                  corner_radius=12)
-            gruppe.pack(side="left", padx=(0, 12), fill="y")
-            ctk.CTkLabel(gruppe, text=kopf,
+        def radio_group(parent, heading):
+            group = ctk.CTkFrame(parent, fg_color=COLOURS["window"],
+                                 corner_radius=12)
+            group.pack(side="left", padx=(0, 12), fill="y")
+            ctk.CTkLabel(group, text=heading,
                          font=ctk.CTkFont(size=12, weight="bold"),
-                         text_color=FARBEN["akzent"]).pack(
+                         text_color=COLOURS["accent"]).pack(
                 anchor="w", padx=14, pady=(10, 2))
-            return gruppe
+            return group
 
-        # Gruppe Sentinel-2 (token-frei)
-        g2 = radio_gruppe(algo_inhalt, "Sentinel-2")
-        for schluessel, wert in (("mode_overview", "overview"),
-                                 ("mode_algae", "algae"),
-                                 ("mode_turbidity", "turbidity"),
-                                 ("mode_ts", "ts")):
+        # Sentinel-2 group (token-free)
+        group_s2 = radio_group(algo_content, "Sentinel-2")
+        for key, value in (("mode_overview", "overview"),
+                           ("mode_algae", "algae"),
+                           ("mode_turbidity", "turbidity"),
+                           ("mode_ts", "ts")):
             rb = ctk.CTkRadioButton(
-                g2, text="", variable=self.modus, value=wert,
-                fg_color=FARBEN["akzent"], text_color=FARBEN["text"])
+                group_s2, text="", variable=self.mode, value=value,
+                fg_color=COLOURS["accent"], text_color=COLOURS["text"])
             rb.pack(anchor="w", padx=14, pady=3)
-            self.radios.append((rb, schluessel))
+            self.radios.append((rb, key))
 
-        # Gruppe Sentinel-1 (CDSE-Credentials noetig)
-        g1 = radio_gruppe(algo_inhalt, "Sentinel-1")
+        # Sentinel-1 group (needs the CDSE login)
+        group_s1 = radio_group(algo_content, "Sentinel-1")
         rb = ctk.CTkRadioButton(
-            g1, text="", variable=self.modus, value="oil",
-            fg_color=FARBEN["akzent"], text_color=FARBEN["text"])
+            group_s1, text="", variable=self.mode, value="oil",
+            fg_color=COLOURS["accent"], text_color=COLOURS["text"])
         rb.pack(anchor="w", padx=14, pady=3)
         self.radios.append((rb, "mode_oil"))
 
-        # --- Karte 2: Gebiet & Zeitraum ---
-        gebiet_rahmen = ctk.CTkFrame(self, fg_color=FARBEN["karte"],
+        # --- Card 2: Region & time range ---
+        region_frame = ctk.CTkFrame(self, fg_color=COLOURS["card"],
                                     corner_radius=16, border_width=1,
                                     border_color="#1f4a7a")
-        self.titel_gebiet = ctk.CTkLabel(
-            gebiet_rahmen, text="", font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=FARBEN["text"])
-        self.titel_gebiet.pack(anchor="w", padx=18, pady=(12, 2))
-        g = ctk.CTkFrame(gebiet_rahmen, fg_color="transparent")
-        g.pack(fill="x", padx=14, pady=(2, 12))
-        g.columnconfigure(1, weight=1)
+        self.title_region = ctk.CTkLabel(
+            region_frame, text="", font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=COLOURS["text"])
+        self.title_region.pack(anchor="w", padx=18, pady=(12, 2))
+        grid = ctk.CTkFrame(region_frame, fg_color="transparent")
+        grid.pack(fill="x", padx=14, pady=(2, 12))
+        grid.columnconfigure(1, weight=1)
 
-        self.lbl_gebiet = ctk.CTkLabel(g, text="",
-                                       text_color=FARBEN["text_schwach"])
-        self.gebiet = ctk.StringVar()
-        self.cb_gebiet = ctk.CTkComboBox(
-            g, variable=self.gebiet, state="readonly", values=[],
-            width=340, fg_color=FARBEN["fenster"], button_color=FARBEN["akzent"],
-            text_color=FARBEN["text"], border_color="#1f4a7a",
-            command=self._bbox_umschalten)
+        self.lbl_region = ctk.CTkLabel(grid, text="",
+                                       text_color=COLOURS["text_weak"])
+        self.region = ctk.StringVar()
+        self.cb_region = ctk.CTkComboBox(
+            grid, variable=self.region, state="readonly", values=[],
+            width=340, fg_color=COLOURS["window"],
+            button_color=COLOURS["accent"], text_color=COLOURS["text"],
+            border_color="#1f4a7a", command=self.switch_bbox)
 
-        self.lbl_bbox = ctk.CTkLabel(g, text="",
-                                     text_color=FARBEN["text_schwach"])
-        self.ent_bbox = ctk.CTkEntry(g, width=340,
-                                     fg_color=FARBEN["fenster"],
-                                     text_color=FARBEN["text"],
+        self.lbl_bbox = ctk.CTkLabel(grid, text="",
+                                     text_color=COLOURS["text_weak"])
+        self.ent_bbox = ctk.CTkEntry(grid, width=340,
+                                     fg_color=COLOURS["window"],
+                                     text_color=COLOURS["text"],
                                      border_color="#1f4a7a")
-        self.ent_bbox.insert(0, ", ".join(str(x) for x in REGIONEN["ostsee"]))
+        self.ent_bbox.insert(0, ", ".join(str(x) for x in REGIONS["baltic"]))
 
-        self.lbl_von = ctk.CTkLabel(g, text="",
-                                    text_color=FARBEN["text_schwach"])
-        self.ent_von = ctk.CTkEntry(g, width=120,
-                                    fg_color=FARBEN["fenster"],
-                                    text_color=FARBEN["text"],
-                                    border_color="#1f4a7a")
-        self.ent_von.insert(0, "2026-06-01")
+        self.lbl_from = ctk.CTkLabel(grid, text="",
+                                     text_color=COLOURS["text_weak"])
+        self.ent_from = ctk.CTkEntry(grid, width=120,
+                                     fg_color=COLOURS["window"],
+                                     text_color=COLOURS["text"],
+                                     border_color="#1f4a7a")
+        self.ent_from.insert(0, "2026-06-01")
 
-        self.lbl_bis = ctk.CTkLabel(g, text="",
-                                    text_color=FARBEN["text_schwach"])
-        self.ent_bis = ctk.CTkEntry(g, width=120,
-                                    fg_color=FARBEN["fenster"],
-                                    text_color=FARBEN["text"],
-                                    border_color="#1f4a7a")
-        self.ent_bis.insert(0, "2026-09-30")
+        self.lbl_to = ctk.CTkLabel(grid, text="",
+                                   text_color=COLOURS["text_weak"])
+        self.ent_to = ctk.CTkEntry(grid, width=120,
+                                   fg_color=COLOURS["window"],
+                                   text_color=COLOURS["text"],
+                                   border_color="#1f4a7a")
+        self.ent_to.insert(0, "2026-09-30")
 
-        self.lbl_wolken = ctk.CTkLabel(g, text="",
-                                       text_color=FARBEN["text_schwach"])
-        self.ent_wolken = ctk.CTkEntry(g, width=80,
-                                       fg_color=FARBEN["fenster"],
-                                       text_color=FARBEN["text"],
+        self.lbl_clouds = ctk.CTkLabel(grid, text="",
+                                       text_color=COLOURS["text_weak"])
+        self.ent_clouds = ctk.CTkEntry(grid, width=80,
+                                       fg_color=COLOURS["window"],
+                                       text_color=COLOURS["text"],
                                        border_color="#1f4a7a")
-        self.ent_wolken.insert(0, "20")
+        self.ent_clouds.insert(0, "20")
 
-        zeilen = [
-            (self.lbl_gebiet, self.cb_gebiet),
+        rows = [
+            (self.lbl_region, self.cb_region),
             (self.lbl_bbox, self.ent_bbox),
-            (self.lbl_von, self.ent_von),
-            (self.lbl_bis, self.ent_bis),
-            (self.lbl_wolken, self.ent_wolken),
+            (self.lbl_from, self.ent_from),
+            (self.lbl_to, self.ent_to),
+            (self.lbl_clouds, self.ent_clouds),
         ]
-        for zeile, (label, widget) in enumerate(zeilen):
-            label.grid(row=zeile, column=0, sticky="w", pady=4, padx=(4, 12))
-            widget.grid(row=zeile, column=1, sticky="w", pady=4)
+        for row, (label, widget) in enumerate(rows):
+            label.grid(row=row, column=0, sticky="w", pady=4, padx=(4, 12))
+            widget.grid(row=row, column=1, sticky="w", pady=4)
 
-        algo_rahmen.pack(fill="x", padx=18, pady=(14, 6))
-        gebiet_rahmen.pack(fill="x", padx=18, pady=6)
+        algo_frame.pack(fill="x", padx=18, pady=(14, 6))
+        region_frame.pack(fill="x", padx=18, pady=6)
 
-        # --- Start-Button, Status, Ergebnis, Bild ---
-        leiste = ctk.CTkFrame(self, fg_color="transparent")
-        leiste.pack(fill="x", padx=18, pady=(8, 4))
+        # --- Start button, status, progress, result, map ---
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.pack(fill="x", padx=18, pady=(8, 4))
         self.btn_start = ctk.CTkButton(
-            leiste, text="", command=self.starten, width=200, height=40,
-            corner_radius=20, fg_color=FARBEN["akzent"],
-            hover_color=FARBEN["akzent_hell"],
+            bar, text="", command=self.start, width=200, height=40,
+            corner_radius=20, fg_color=COLOURS["accent"],
+            hover_color=COLOURS["accent_light"],
             font=ctk.CTkFont(size=13, weight="bold"))
         self.btn_start.pack(side="left")
-        self.status = ctk.CTkLabel(leiste, text="",
-                                   text_color=FARBEN["text_schwach"])
+        self.status = ctk.CTkLabel(bar, text="",
+                                   text_color=COLOURS["text_weak"])
         self.status.pack(side="left", padx=14)
 
-        # Fortschrittsbalken (0..1, gefuellt von den Analyse-Modulen)
+        # Progress bar (0..1, filled by the analysis modules)
         self.progress = ctk.CTkProgressBar(
-            self, height=10, progress_color=FARBEN["akzent"],
-            fg_color=FARBEN["karte"], corner_radius=5)
+            self, height=10, progress_color=COLOURS["accent"],
+            fg_color=COLOURS["card"], corner_radius=5)
         self.progress.set(0)
         self.progress.pack(fill="x", padx=18, pady=(0, 4))
 
-        self.ergebnis = ctk.CTkTextbox(self, height=110,
-                                       fg_color=FARBEN["karte"],
-                                       corner_radius=12,
-                                       text_color=FARBEN["text"])
-        self.ergebnis.pack(fill="x", padx=18, pady=(4, 8))
+        self.result = ctk.CTkTextbox(self, height=110,
+                                     fg_color=COLOURS["card"],
+                                     corner_radius=12,
+                                     text_color=COLOURS["text"])
+        self.result.pack(fill="x", padx=18, pady=(4, 8))
 
-        self.bild_label = ctk.CTkLabel(self, text="")
-        self.bild_label.pack(pady=(0, 18))
+        self.map_label = ctk.CTkLabel(self, text="")
+        self.map_label.pack(pady=(0, 18))
 
-        self.texte_setzen()
+        self.apply_texts()
 
-    def texte_setzen(self):
-        """Alle UI-Texte auf die gewaehlte Sprache umstellen."""
-        t = self.texte.get(self.sprache.get(), self.texte["de"])
+    # ---------- Language switching ----------
+
+    def apply_texts(self):
+        """Switches all UI texts to the selected language."""
+        t = self.texts.get(self.language.get(), self.texts["de"])
         self.title(t["title"])
-        self.titel_label.configure(text=t["title"])
-        self.lbl_sprache.configure(text=t["language"])
-        self.titel_algo.configure(text=t["algorithm"])
-        self.titel_gebiet.configure(text=t["region"])
+        self.title_label.configure(text=t["title"])
+        self.lbl_language.configure(text=t["language"])
+        self.title_algo.configure(text=t["algorithm"])
+        self.title_region.configure(text=t["region"])
 
-        # Radiobutton-Texte (Werte wie "overview"/"oil" bleiben erhalten)
-        for widget, schluessel in self.radios:
-            widget.configure(text=t[schluessel])
+        # Radio button texts (values like "overview"/"oil" are kept)
+        for widget, key in self.radios:
+            widget.configure(text=t[key])
 
-        self.cb_gebiet.configure(values=[
-            t["region_ostsee"], t["region_nordsee"], t["region_custom"]])
-        self.cb_gebiet.set({
-            "ostsee": t["region_ostsee"],
-            "nordsee": t["region_nordsee"],
+        self.cb_region.configure(values=[
+            t["region_baltic"], t["region_north_sea"], t["region_custom"]])
+        self.cb_region.set({
+            "baltic": t["region_baltic"],
+            "north_sea": t["region_north_sea"],
             "custom": t["region_custom"],
-        }[self.gebiet.get() if self.gebiet.get() in
-          ("ostsee", "nordsee", "custom") else "ostsee"])
+        }[self.region.get() if self.region.get() in
+          ("baltic", "north_sea", "custom") else "baltic"])
 
-        self.lbl_gebiet.configure(text=t["region"])
+        self.lbl_region.configure(text=t["region"])
         self.lbl_bbox.configure(text=t["bbox_hint"])
-        self.lbl_von.configure(text=t["date_from"])
-        self.lbl_bis.configure(text=t["date_to"])
-        self.lbl_wolken.configure(text=t["clouds"])
+        self.lbl_from.configure(text=t["date_from"])
+        self.lbl_to.configure(text=t["date_to"])
+        self.lbl_clouds.configure(text=t["clouds"])
         self.btn_start.configure(text=t["start"])
 
-    def _bbox_umschalten(self, _=None):
-        t = self.texte.get(self.sprache.get(), self.texte["de"])
-        gewaehlt = self.cb_gebiet.get()
-        if gewaehlt == t["region_ostsee"]:
+    def switch_bbox(self, _=None):
+        t = self.texts.get(self.language.get(), self.texts["de"])
+        chosen = self.cb_region.get()
+        if chosen == t["region_baltic"]:
             self.ent_bbox.delete(0, "end")
-            self.ent_bbox.insert(0, ", ".join(str(x) for x in REGIONEN["ostsee"]))
-        elif gewaehlt == t["region_nordsee"]:
+            self.ent_bbox.insert(0, ", ".join(str(x) for x in REGIONS["baltic"]))
+        elif chosen == t["region_north_sea"]:
             self.ent_bbox.delete(0, "end")
-            self.ent_bbox.insert(0, ", ".join(str(x) for x in REGIONEN["nordsee"]))
-        # custom: Eingabe frei lassen
+            self.ent_bbox.insert(0, ", ".join(str(x) for x in REGIONS["north_sea"]))
+        # custom: leave the input free
 
-    # ---------- Analyse (Threads) ----------
+    # ---------- Analysis (threads) ----------
 
-    def _log(self, nachricht):
-        self.after(0, lambda: self.status.configure(text=nachricht))
+    def log(self, message):
+        self.after(0, lambda: self.status.configure(text=message))
 
-    def _fortschritt(self, wert):
-        """Callback fuer die Analyse-Module (0..1), Thread-sicher."""
-        self.after(0, lambda: self.progress.set(min(1.0, max(0.0, wert))))
+    def report_progress(self, value):
+        """Callback for the analysis modules (0..1), thread-safe."""
+        self.after(0, lambda: self.progress.set(min(1.0, max(0.0, value))))
 
-    def _modus_key(self, t):
-        return self.modus.get()  # Radio-Wert ist gleichzeitig der Modus-Key
+    def current_texts(self):
+        return self.texts.get(self.language.get(), self.texts["de"])
 
-    def starten(self):
-        if self.laeuft:
-            t = self.texte.get(self.sprache.get())
+    def start(self):
+        if self.busy:
+            t = self.current_texts()
             import tkinter.messagebox as mb
             mb.showinfo(t["hint"], t["hint_running"])
             return
-        t = self.texte.get(self.sprache.get(), self.texte["de"])
+        t = self.current_texts()
         try:
             bbox = [float(x) for x in self.ent_bbox.get().split(",")]
             if len(bbox) != 4:
-                raise ValueError("4 Werte noetig")
-            wolke = float(self.ent_wolken.get())
+                raise ValueError("4 values needed")
+            max_cloud = float(self.ent_clouds.get())
         except ValueError:
             import tkinter.messagebox as mb
             mb.showerror(t["status_error"], t["bbox_hint"])
             return
 
-        self.laeuft = True
+        self.busy = True
         self.btn_start.configure(state="disabled")
-        self._fortschritt(0)
+        self.report_progress(0)
         threading.Thread(
-            target=self._analyse_thread,
-            args=(bbox, self.ent_von.get().strip(), self.ent_bis.get().strip(),
-                  wolke, self._modus_key(t), t, self._fortschritt),
+            target=self.analysis_thread,
+            args=(bbox, self.ent_from.get().strip(), self.ent_to.get().strip(),
+                  max_cloud, self.mode.get(), t, self.report_progress),
             daemon=True,
         ).start()
 
-    def _analyse_thread(self, bbox, von, bis, wolke, modus, t, fort):
+    def analysis_thread(self, bbox, date_from, date_to, max_cloud, mode,
+                        t, progress):
         try:
-            if modus == "oil":
-                ergebnis = oel_analyse(bbox, von, bis, self._log, t, fort)
-            elif modus == "ts":
-                ergebnis = analysiere_zeitreihe(bbox, von, bis, wolke,
-                                                self._log, t, fort)
+            if mode == "oil":
+                outcome = oil_analyse(bbox, date_from, date_to,
+                                      self.log, t, progress)
+            elif mode == "ts":
+                outcome = analyse_timeseries(bbox, date_from, date_to,
+                                             max_cloud, self.log, t, progress)
             else:
-                ergebnis = analysiere_s2(bbox, von, bis, wolke, modus,
-                                         self._log, t, fort)
-            zusammenfassung, png_pfad = ergebnis
-            self.after(0, self._fertig, zusammenfassung, png_pfad, t)
-        except LoginNoetig:
-            # Kein gueltiger Token -> Anmeldedialog zeigen, dann erneut starten
-            self.after(0, self._login_dialog,
-                       (bbox, von, bis, wolke, modus, t, fort))
+                outcome = analyse_s2(bbox, date_from, date_to, max_cloud,
+                                     mode, self.log, t, progress)
+            summary, png_path = outcome
+            self.after(0, self.finished, summary, png_path, t)
+        except LoginRequired:
+            # No valid token -> show the browser login, then retry
+            self.after(0, self.login_dialog,
+                       (bbox, date_from, date_to, max_cloud, mode, t, progress))
         except Exception as e:
-            fehler = "".join(traceback.format_exception_only(type(e), e)).strip()
-            self.after(0, self._fehler, fehler, t)
+            error = "".join(traceback.format_exception_only(type(e), e)).strip()
+            self.after(0, self.failed, error, t)
 
-    def _fertig(self, zusammenfassung, png_pfad, t):
-        self.ergebnis.configure(state="normal")
-        self.ergebnis.delete("1.0", "end")
-        self.ergebnis.insert("1.0", f"{t['summary']}:\n{zusammenfassung}")
-        self.status.configure(text=t["status_done"], text_color=FARBEN["erfolg"])
-        self.progress.set(1.0)
-        self._bild_zeigen(png_pfad)
-        self.laeuft = False
-        self.btn_start.configure(state="normal")
+    def _retry_analysis(self, args):
+        threading.Thread(target=self.analysis_thread, args=args,
+                         daemon=True).start()
 
-    def _login_dialog(self, args):
-        """Anmeldedialog fuer CDSE (wird nur beim Oel-Modus benoetigt)."""
-        t = self.texte.get(self.sprache.get(), self.texte["de"])
+    # ---------- Login (credentials input dialog) ----------
+
+    def login_dialog(self, args):
+        """Input dialog for the CDSE OAuth client.
+
+        Shown when no credentials are configured (missing .env) or the
+        token has expired. The user can save the credentials to .env
+        so this dialog will not appear again.
+        """
+        t = self.current_texts()
         dialog = ctk.CTkToplevel(self)
         dialog.title(t["login_title"])
-        dialog.geometry("400x300")
-        dialog.grab_set()  # modal: Hintergrund blockieren
+        dialog.geometry("480x360")
+        dialog.grab_set()  # modal: block the background
 
-        ctk.CTkLabel(dialog, text=t["login_info"], wraplength=350,
+        ctk.CTkLabel(dialog, text=t["login_info"], wraplength=420,
                      justify="left").pack(padx=16, pady=(14, 6))
-        ent_user = ctk.CTkEntry(dialog, width=310,
-                                placeholder_text=t["login_user"])
-        ent_user.pack(pady=4)
-        ent_pass = ctk.CTkEntry(dialog, width=310, show="*",
-                                placeholder_text=t["login_pass"])
-        ent_pass.pack(pady=4)
-        ent_totp = ctk.CTkEntry(dialog, width=310,
-                                placeholder_text=t["login_totp"])
-        ent_totp.pack(pady=4)
-        fehler = ctk.CTkLabel(dialog, text="", text_color=FARBEN["fehler"])
-        fehler.pack()
+
+        ent_id = ctk.CTkEntry(dialog, width=340,
+                              placeholder_text=t["login_client_id"])
+        ent_id.pack(pady=4)
+        ent_secret = ctk.CTkEntry(dialog, width=340, show="*",
+                                  placeholder_text=t["login_client_secret"])
+        ent_secret.pack(pady=4)
+
+        save_to_env = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(dialog, text=t["login_save_env"],
+                        variable=save_to_env).pack(pady=6)
+
+        error_label = ctk.CTkLabel(dialog, text="",
+                                   text_color=COLOURS["error"])
+        error_label.pack()
 
         def ok(_event=None):
-            login = {"benutzer": ent_user.get().strip(),
-                     "passwort": ent_pass.get(),
-                     "totp": ent_totp.get().strip() or None}
-            if not login["benutzer"] or not login["passwort"]:
-                fehler.configure(text=t["login_failed"])
+            client_id = ent_id.get().strip()
+            client_secret = ent_secret.get().strip()
+            if not client_id or not client_secret:
+                error_label.configure(text=t["login_failed"])
                 return
             try:
-                hole_token(login)  # Token holen + cachen
+                get_access_token({"client_id": client_id,
+                                  "client_secret": client_secret})
             except Exception:
-                fehler.configure(text=t["login_failed"])
+                error_label.configure(text=t["login_failed"])
                 return
+            if save_to_env.get():
+                try:
+                    save_credentials_to_env(client_id, client_secret)
+                except OSError:
+                    pass  # saving failed -> works for this session anyway
             dialog.destroy()
-            # Analyse mit jetzt gueltigem Token erneut starten
-            threading.Thread(target=self._analyse_thread, args=args,
-                             daemon=True).start()
+            self._retry_analysis(args)
 
         ctk.CTkButton(dialog, text=t["login_ok"], command=ok).pack(pady=10)
         dialog.bind("<Return>", ok)
 
-    def _fehler(self, fehler, t):
-        self.status.configure(text=t["status_error"],
-                              text_color=FARBEN["fehler"])
-        import tkinter.messagebox as mb
-        mb.showerror(t["status_error"], fehler)
-        self.laeuft = False
+    # ---------- Results ----------
+
+    def finished(self, summary, png_path, t):
+        self.result.configure(state="normal")
+        self.result.delete("1.0", "end")
+        self.result.insert("1.0", f"{t['summary']}:\n{summary}")
+        self.status.configure(text=t["status_done"],
+                              text_color=COLOURS["success"])
+        self.progress.set(1.0)
+        self.show_map(png_path)
+        self.busy = False
         self.btn_start.configure(state="normal")
 
-    def _bild_zeigen(self, pfad):
-        bild = tk.PhotoImage(file=pfad)
-        faktor = max(1, bild.width() // 800 + 1)
-        bild = bild.subsample(faktor, faktor)
-        self.bild_label.configure(image=bild)
-        self.bild_label.image = bild  # Referenz halten!
+    def failed(self, error, t):
+        self.status.configure(text=t["status_error"],
+                              text_color=COLOURS["error"])
+        import tkinter.messagebox as mb
+        mb.showerror(t["status_error"], error)
+        self.busy = False
+        self.btn_start.configure(state="normal")
+
+    def show_map(self, path):
+        image = tk.PhotoImage(file=path)
+        factor = max(1, image.width() // 800 + 1)
+        image = image.subsample(factor, factor)
+        self.map_label.configure(image=image)
+        self.map_label.image = image  # keep a reference!
 
 
 if __name__ == "__main__":
